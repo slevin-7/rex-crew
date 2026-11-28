@@ -1034,6 +1034,30 @@ def tick(rex, run, policy):
     return None
 
 
+def with_settings(agent_args, env):
+    """AGENT_ARGS with ENV merged into the env of its --settings JSON (or one added): claude reads only one --settings.
+    A --settings that names a file cannot be merged here (it is on the host): exit 6."""
+    args = list(agent_args)
+    for i, x in enumerate(args):
+        if x == "--settings" or x.startswith("--settings="):
+            raw = x.split("=", 1)[1] if "=" in x else (args[i + 1] if i + 1 < len(args) else "")
+            try:
+                cfg = json.loads(raw)
+            except ValueError:
+                cfg = None
+            if not isinstance(cfg, dict) or not isinstance(cfg.get("env", {}), dict):
+                die("--subagent-model needs your --settings as inline JSON (a file on the host cannot be merged): "
+                    "put CLAUDE_CODE_SUBAGENT_MODEL into that file's env instead", USAGE)
+            cfg["env"] = {**cfg.get("env", {}), **env}
+            merged = json.dumps(cfg, separators=(",", ":"))
+            if "=" in x:
+                args[i] = "--settings=" + merged
+            else:
+                args[i + 1] = merged
+            return args
+    return args + ["--settings", json.dumps({"env": env}, separators=(",", ":"))]
+
+
 def start(rex, a, agent_args):
     refuse_if_stopped("start")
     check_name(a.name)
@@ -1045,8 +1069,8 @@ def start(rex, a, agent_args):
         if v is not None and ((opt == "advisor" and agent != "claude") or not re.fullmatch(r"[a-z][a-z0-9.-]{1,63}", v)):
             die(f"--{opt.replace('_', '-')} {v[:40]!r}: " + ("only for claude workers (Codex has no advisor)" if agent != "claude"
                 else "give a model alias (haiku, sonnet, opus) or a model ID"), USAGE)
-    if getattr(a, "subagent_model", None) and agent == "claude" and "--settings" in agent_args:
-        die("--subagent-model passes its own --settings to claude: put CLAUDE_CODE_SUBAGENT_MODEL into your --settings JSON's env instead", USAGE)
+    if getattr(a, "subagent_model", None) and agent == "claude":
+        with_settings(agent_args, {})  # dies now, before anything is put on the host, if the worker's --settings is a file
     try:  # bytes, not text: a task that is not UTF-8 or has CRLF line ends must arrive as written
         task = getattr(a, "task_bytes", None)  # fanout has read it already
         if task is None and a.task == "-":
@@ -1116,6 +1140,9 @@ def launch(rex, a, agent_args, task, claim):
     sub, adv = getattr(a, "subagent_model", None), getattr(a, "advisor", None)
     if agent == "codex" and sub:  # Codex's own keys; a spawn that names a model still wins (Codex cannot force it)
         agent_args = ["-c", f'agents.default_subagent_model="{sub}"', "-c", 'agents.default_subagent_reasoning_effort="low"', *agent_args]
+    if agent == "claude" and sub:  # merged into the worker's own --settings, if it has one
+        agent_args = with_settings(agent_args, {"CLAUDE_CODE_SUBAGENT_MODEL": sub, "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
+                                                "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH": "1"})
     if agent == "codex":  # `codex [OPTIONS] PROMPT`; a variadic option (--image) would swallow the prompt: `--` ends the options
         words = (" ".join(shlex.quote(x) for x in agent_args) + " -- " if agent_args else "") + shlex.quote(prompt)
     else:  # The prompt goes first: --allowedTools is variadic and would swallow it.
@@ -1124,9 +1151,6 @@ def launch(rex, a, agent_args, task, claim):
     # bigger one), and subagents open no subagents of their own. Passed as --settings, not exported: an "env" block
     # in the host's ~/.claude/settings.json beats the process environment, the command line beats both.
     # The advisor: a stronger model the worker consults.
-    if sub and agent == "claude":
-        words += " --settings " + shlex.quote(json.dumps({"env": {"CLAUDE_CODE_SUBAGENT_MODEL": sub, "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
-                                                                  "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH": "1"}}, separators=(",", ":")))
     words += f" --advisor {adv}" if adv else ""
     line = (f"export PATH=\"{HOST_PATH}:$PATH\"; cd -- " + d + f" && exec {agent} " + words)
     try:

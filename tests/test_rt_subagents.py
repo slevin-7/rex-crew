@@ -32,10 +32,16 @@ class Subagents(rc.Codex):
         self.assertEqual(code, 6, err)
         self.assertIn("model alias", err)
 
-    def test_own_settings_and_subagent_model_do_not_mix(self):
-        code, _, err = self.go("--subagent-model", "haiku", "--", "--settings", "{}")
+    def test_own_inline_settings_are_merged(self):
+        self.assertEqual(self.go("--subagent-model", "haiku", "--", "--settings", '{"enabledPlugins":{"p@p":false}}')[0], 0)
+        line = self.prog("w1")
+        self.assertEqual(line.count("--settings"), 1, line)
+        self.assertIn('{"enabledPlugins":{"p@p":false},"env":{"CLAUDE_CODE_SUBAGENT_MODEL":"haiku"', line)
+
+    def test_a_settings_file_cannot_be_merged(self):
+        code, _, err = self.go("--subagent-model", "haiku", "--", "--settings", "/host/s.json")
         self.assertEqual(code, 6, err)
-        self.assertIn("your --settings", err)
+        self.assertIn("inline JSON", err)
 
     def test_codex_has_no_advisor(self):
         code, _, err = self.go("--agent", "codex", "--advisor", "opus")
