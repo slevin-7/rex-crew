@@ -497,7 +497,7 @@ def paused(scr):
     when its last lines say it hit the usage limit. None otherwise."""
     lines = [l.strip() for l in scr.splitlines() if l.strip() and "──────────" not in l]
     cut = max((i for i, l in enumerate(lines) if re.match(r"^(❯|›|>)(\s|$)", l)), default=len(lines))
-    job = next((m.group(0) for l in lines[cut + 1:] for m in [re.search(r"\b\d+ (shells?|monitors?)\b", l)] if m), None)
+    job = next((m.group(0) for l in lines[cut + 1:] for m in [re.search(r"\b\d+ (shells?|monitors?|background tasks?)\b", l)] if m), None)
     if job:
         return "job", job
     hit = next((l for l in reversed(lines[:cut][-15:]) if LIMIT.search(l)), None)
@@ -505,6 +505,22 @@ def paused(scr):
         r = re.search(r"(?:resets?(?: at)?|try again at)\s+([^·()\n.]{1,30})", hit, re.I)
         return "limit", oneline(f"resets {r.group(1).strip()}" if r else "reset time not shown", 60)
     return None
+
+
+JOB_MSG = re.compile(r"\b\d+ (shells?|monitors?|background tasks?)\b.*still running", re.I)
+
+
+def resting(rex, block, rec):
+    """The job a worker waits on when it reports `working` only because of it: Claude Code keeps reporting working
+    ('2 monitors still running') while its own background shells or monitors run, also after its turn ended at an
+    empty prompt. None when it really works (its footer says esc to interrupt) or says nothing of the kind."""
+    if rec.get("state") != "working" or not JOB_MSG.search(str(rec.get("msg") or "")):
+        return None
+    scr = rex.screen(block, 40)
+    if re.search(r"esc to interrupt", "\n".join(input_region(scr, below=True)), re.I) or dialog_open(scr):
+        return None
+    p = paused(scr)
+    return p[1] if p and p[0] == "job" else None
 
 
 def dialog_open(scr):
@@ -990,6 +1006,11 @@ def tick(rex, run, policy):
     run.pop("gone", None)
     if state == "working":
         run["seen"] = True
+        job = resting(rex, run["block"], rec)
+        if job:
+            run["job"] = job
+        else:
+            run.pop("job", None)
         watch_screen(rex, run)
     elif state == "done" and (run.get("seen") or age > 30):
         return ended(rex, run)
@@ -1597,7 +1618,7 @@ def cmd_send(rex, a):
     text = " ".join(a.text)
     rec = rex.status(a.block)
     state = rec.get("state")
-    if state not in ("done", "idle"):
+    if state not in ("done", "idle") and not resting(rex, a.block, rec):
         die(f"not sent: the worker is {state or 'not reporting'}, not at its prompt (a stray Return would answer its dialog). "
             f"Wait with `rex-crew collect`; if it is blocked, use approve, deny or answer; see `rex-crew status`. "
             f"Quiet for minutes? Read `rex-crew screen BLOCK`: a worker waiting on a person is `close`d and started again with a narrower task", USAGE)
