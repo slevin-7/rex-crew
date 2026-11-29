@@ -6,7 +6,7 @@ status, answers routine permission prompts from a policy file, hands every other
 you, and returns each worker's written report plus what is actually on disk (git, a verify command).
 `run` is both for a single task. Standard library only. See README.md.
 """
-import argparse, base64, calendar, contextlib, hashlib, json, os, posixpath, re, shlex, socket, stat, subprocess, sys, tempfile, time
+import html, argparse, base64, calendar, contextlib, hashlib, json, os, posixpath, re, shlex, socket, stat, subprocess, sys, tempfile, time
 try:
     import fcntl
 except ImportError:  # no flock on this platform: updates are still atomic, just not serialized
@@ -43,6 +43,85 @@ def read_preamble(path):
     if not data.strip():
         die(f"the preamble {path} is empty: give a file with the standing instructions, or leave --preamble out", USAGE)
     return data
+
+
+ROLE_KEYS = ("description", "agent", "model", "subagent_model", "advisor", "budget", "read_only")
+ROLE_DIRS = (os.path.expanduser("~/.config/rex-crew/roles"),
+             os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "roles"))  # yours first, then the shipped ones
+
+
+def role_files():
+    """{name: path} of every role, the user's own winning over a shipped one of the same name."""
+    found = {}
+    for d in reversed(ROLE_DIRS):
+        try:
+            found.update({f[:-3]: os.path.join(d, f) for f in os.listdir(d) if f.endswith(".md") and re.fullmatch(NAME_RE, f[:-3])})
+        except OSError:
+            pass
+    return found
+
+
+def load_role(name):
+    """A role file: `key: value` lines between two `---` lines (ROLE_KEYS), then the role's standing instructions."""
+    path = role_files().get(name)
+    if not path:
+        die(f"no role named {name!r}: see `rex-crew roles` (yours go in {ROLE_DIRS[0]}/NAME.md)", USAGE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        die(f"cannot read the role {path}: {e}", USAGE)
+    m = re.match(r"---\n(.*?)\n---\n(.*)", text, re.S)
+    if not m:
+        die(f"the role {path} must start with a `---` block of settings, then the instructions", USAGE)
+    meta = {}
+    for line in m.group(1).splitlines():
+        k, sep, v = line.partition(":")
+        k, v = k.strip(), v.strip()
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not sep or k not in ROLE_KEYS:
+            die(f"the role {path}: unknown setting {line.strip()[:60]!r}; allowed: {', '.join(ROLE_KEYS)}", USAGE)
+        meta[k] = v
+    if meta.get("agent", "claude") not in AGENTS:
+        die(f"the role {path}: agent must be one of {', '.join(AGENTS)}", USAGE)
+    if meta.get("read_only", "false") not in ("true", "false"):
+        die(f"the role {path}: read_only must be true or false", USAGE)
+    if "budget" in meta:
+        parse_budget(meta["budget"], f"the role {path}: budget")
+    if not m.group(2).strip():
+        die(f"the role {path} has no instructions after its settings", USAGE)
+    return {"name": name, "path": path, "meta": meta, "body": m.group(2).strip()}
+
+
+def parse_budget(text, what="--budget"):
+    """'30m', '2h', '90s' -> {'secs': N}; '500k', '2M' -> {'tokens': N} (fresh tokens: input, cache writes and output)."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhkM])\s*", str(text or ""))
+    if not m or float(m.group(1)) <= 0:
+        die(f"{what} {str(text)[:20]!r}: give a time (30m, 2h, 90s) or a token count (500k, 2M)", USAGE)
+    n, u = float(m.group(1)), m.group(2)
+    if u in "smh":
+        return {"secs": int(n * {"s": 1, "m": 60, "h": 3600}[u]), "text": text.strip()}
+    return {"tokens": int(n * {"k": 1000, "M": 1000000}[u]), "text": text.strip()}
+
+
+def apply_role(a, agent_args):
+    """Fill what the command line left open from the role; the command line always wins. Returns the agent arguments."""
+    role = load_role(a.role)
+    meta = role["meta"]
+    a.role_body = role["body"]
+    if getattr(a, "agent", None) is None and "agent" in meta:
+        a.agent = meta["agent"]
+    for k in ("subagent_model", "advisor", "budget"):
+        if getattr(a, k, None) is None and meta.get(k):
+            if k == "advisor" and (a.agent or "claude") != "claude":
+                continue  # the role's advisor is for claude; a Codex worker of that role simply has none
+            setattr(a, k, meta[k])
+    if not getattr(a, "read_only", False):
+        a.read_only = meta.get("read_only") == "true"
+    if meta.get("model") and not any(x in ("--model", "-m") or x.startswith("--model=") for x in agent_args):
+        agent_args = ["--model", meta["model"], *agent_args]
+    return agent_args
 
 
 def clean(text):
@@ -252,6 +331,10 @@ class Rex:
     def screen(self, block, lines=20):
         out = self.call("capture", "-s", self.session, "-b", block, "--trim", check=False).stdout
         return "\n".join([l for l in out.splitlines() if l.strip()][-lines:])
+
+    def html(self, block):
+        """The screen with its styling (Claude Code draws its prompt suggestion dimmed), or "" if the host would not say."""
+        return self.call("capture", "-s", self.session, "-b", block, "--trim", "--format", "html", check=False).stdout
 
     def key(self, block, key):
         self.call("send-key", "-s", self.session, "-b", block, key)
@@ -521,6 +604,23 @@ def resting(rex, block, rec):
         return None
     p = paused(scr)
     return p[1] if p and p[0] == "job" else None
+
+
+RULE = re.compile(r"(─|&#9472;){10}")
+
+
+def typed_in_box(scr):
+    """Text a person typed into Claude Code's input box (between its last two rules), or "" for an empty box. Takes the
+    plain screen or Rex's HTML capture; in HTML, Claude Code's dimmed prompt suggestion is not typed text."""
+    lines = scr.splitlines()
+    rules = [i for i, l in enumerate(lines) if RULE.search(l)]
+    if len(rules) < 2:
+        return ""
+    box = "\n".join(lines[rules[-2] + 1:rules[-1]])
+    if "<div" in scr:
+        box = re.sub(r"<div[^>]*opacity:\s*0?\.[0-6][^>]*>.*?</div>", "", box, flags=re.S)
+        box = html.unescape(re.sub(r"<[^>]+>", "", box))
+    return re.sub(r"^[\s❯›>]+", "", box.replace("\xa0", " ")).strip()
 
 
 def dialog_open(scr):
@@ -982,6 +1082,35 @@ def ended(rex, run):
     return {"state": "done"}
 
 
+BUDGET_GRACE = 300  # seconds a worker told to stop may still take to write its report
+
+
+def enforce_budget(rex, run, state):
+    """Over its budget: a Claude Code worker is told once to stop and report (Claude Code takes a message typed while it
+    works), and every worker is closed BUDGET_GRACE seconds later. Returns a result once the pane is closed."""
+    b, now = run["budget"], time.time()
+    if not run.get("over"):
+        used = now - run["t0"] if "secs" in b else None
+        if used is None and now - run.get("budget_checked", 0) >= 60:
+            run["budget_checked"] = now
+            used = fresh(tokens_of(rex, run))
+        if used is None or used < b.get("secs", b.get("tokens", 0)):
+            return None
+        run["over"] = now
+        scr = rex.screen(run["block"], 40)
+        if agent_of(run) == "claude" and state == "working" and not dialog_open(scr) and not typed_in_box(scr):
+            rex.type(run["block"], f"Your budget ({b['text']}) is used up. Stop now: write your report with what is done and what is open, "
+                                   "then end your turn.")
+            time.sleep(0.5)
+            rex.key(run["block"], "enter")
+        return None
+    if now - run["over"] < (BUDGET_GRACE if agent_of(run) == "claude" else 0):
+        return None
+    rex.close(run["block"])
+    run["over_closed"] = True
+    return {"state": "done"}
+
+
 def tick(rex, run, policy):
     """Look at one worker once. Returns None while it works, or a result dict when it stops."""
     approve, never = policy
@@ -1004,6 +1133,10 @@ def tick(rex, run, policy):
             run.pop("gone", None)
         return None
     run.pop("gone", None)
+    if state in ("working", "blocked") and run.get("budget"):
+        over = enforce_budget(rex, run, state)
+        if over:
+            return over
     if state == "working":
         run["seen"] = True
         job = resting(rex, run["block"], rec)
@@ -1082,6 +1215,9 @@ def with_settings(agent_args, env):
 def start(rex, a, agent_args):
     refuse_if_stopped("start")
     check_name(a.name)
+    if getattr(a, "role", None):
+        agent_args = apply_role(a, agent_args)
+    budget = parse_budget(a.budget) if getattr(a, "budget", None) else None
     agent, hooks = getattr(a, "agent", None) or "claude", getattr(a, "codex_hooks", None)
     check_agent(agent, hooks)
     at_least_one(a.verify_timeout, "--verify-timeout")
@@ -1104,6 +1240,8 @@ def start(rex, a, agent_args):
     pre = getattr(a, "preamble_bytes", None)
     if pre is None and getattr(a, "preamble", None):
         pre = read_preamble(a.preamble)
+    if getattr(a, "role_body", None):
+        task = (f"## Your role: {a.role}\n{a.role_body}\n\n---\n## Your task\n").encode() + task
     if pre:
         task = task + b"\n\n---\n## Standing instructions from the orchestrator\n" + pre.strip() + b"\n"
     # A symlinked DIR and its real path are the same directory: compare what the host resolves.
@@ -1127,7 +1265,9 @@ def start(rex, a, agent_args):
         claim = {"id": f"{int(time.time())}-{a.name}-{os.urandom(3).hex()}", "name": a.name, "dir": a.dir, "real": real,
                  "host": rex.host or "", "session": rex.session, "block": "", "state": "starting", "t0": time.time(),
                  "verify": a.verify, "verify_timeout": a.verify_timeout, "trust": a.trust, "keep": a.keep,  # what 'strays --adopt' needs
-                 "agent": agent, "codex_hooks": hooks, "started": time.strftime("%Y-%m-%d %H:%M")}
+                 "agent": agent, "codex_hooks": hooks, "started": time.strftime("%Y-%m-%d %H:%M"),
+                 "role": getattr(a, "role", None), "read_only": bool(getattr(a, "read_only", False)), "budget": budget,
+                 "review_of": getattr(a, "review_of", None)}
         ledger_update(claim, locked=True)
     try:
         return launch(rex, a, agent_args, task, claim)
@@ -1150,7 +1290,11 @@ def launch(rex, a, agent_args, task, claim):
                f"mkdir -p .rex-crew && rm -f .rex-crew/report-{a.name}.md .rex-crew/task-{a.name}.b64 .rex-crew/task-{a.name}.md && "
                "x=$(git rev-parse --git-common-dir 2>/dev/null) && { grep -qx '.rex-crew/' \"$x/info/exclude\" 2>/dev/null || [ -L \"$x/info/exclude\" ] || echo '.rex-crew/' >> \"$x/info/exclude\"; }; ") if i == 0 else ""
         post = f" && base64 -d < .rex-crew/task-{a.name}.b64 > .rex-crew/task-{a.name}.md && rm .rex-crew/task-{a.name}.b64" if i + step >= len(b64) else ""
-        _, out = rex.sh(f"cd -- {d} || exit 97; {pre}printf %s {b64[i:i + step]} >> .rex-crew/task-{a.name}.b64{post} && echo @@PUT ok")
+        head = "echo \"@@HEAD $(git rev-parse HEAD 2>/dev/null)\"; " if i == 0 else ""
+        _, out = rex.sh(f"cd -- {d} || exit 97; {head}{pre}printf %s {b64[i:i + step]} >> .rex-crew/task-{a.name}.b64{post} && echo @@PUT ok")
+        h = re.search(r"@@HEAD ([0-9a-f]{7,64})", out)
+        if h:
+            claim["head0"] = h.group(1)
         if "@@NOAGENT" in out:
             die(f"{agent} is not installed on the host (not found on its PATH, which includes ~/.local/bin and /opt/homebrew/bin): nothing was started", EXIT["error"])
         if "@@LINK" in out:
@@ -1224,7 +1368,7 @@ def finish(rex, run):
     # A worker controls the report path: never follow a symlink out of the directory, never ship more than REPORT_MAX bytes.
     rep = (f"if [ -L .rex-crew ] || [ -L {f} ]; then printf @LINK@; elif [ -f {f} ]; then head -c {REPORT_MAX + 1} {f} | base64 | tr -d '\\n'; fi; echo; ")
     script = (f"cd -- {d} || exit 97; echo {m}REPORT; {rep}"
-              f"echo {m}GIT; git log -1 --format='%h %s' 2>/dev/null; echo \"branch $(git branch --show-current 2>/dev/null) · dirty $(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')\"; "
+              f"echo {m}GIT; git log -1 --format='%h %s' 2>/dev/null; echo \"head $(git rev-parse HEAD 2>/dev/null)\"; echo \"branch $(git branch --show-current 2>/dev/null) · dirty $(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')\"; "
               f"echo {m}VERIFY; " + (watched(verify, vt, m) if verify else f"echo {m}VRC none"))
     # the verify command may run up to vt seconds: the call waits that long on top
     rc0, out = rex.sh(script, **({"wait": rpc_timeout() + vt + 10} if verify else {}))
@@ -1245,7 +1389,10 @@ def finish(rex, run):
     elif m + "REPORT" not in out or m + "VRC" not in out:
         notes.append("the host's output is incomplete (the terminal kept only its last lines, or the command died): report, git and verify may be missing")
     rc = re.search(re.escape(m) + r"VRC (\S+)", out)
-    res = {"report": report, "git": part(m + "GIT", m + "VERIFY"),
+    git = part(m + "GIT", m + "VERIFY")
+    head = re.search(r"^head ([0-9a-f]{7,64})$", git, re.M)
+    git = re.sub(r"^head \S*\n?", "", git, flags=re.M).strip()
+    res = {"report": report, "git": git,
            "verify_tail": part(m + "VOUT", m + "VRC") if verify else "", "verify_rc": rc.group(1) if rc else "unknown"}
     # "done" only means the turn ended. Say plainly when the result is not clean.
     # The template line `STATUS: done | blocked | failed` is not an answer, and neither is a missing line.
@@ -1258,7 +1405,106 @@ def finish(rex, run):
         None if res["verify_rc"] in ("0", "none") else (f"verify did not finish within {vt}s and was killed" if res["verify_rc"] == "timeout"
                                                         else f"verify failed (exit {res['verify_rc']})"),
         None if not re.search(r"dirty [1-9]", res["git"]) else "uncommitted changes in the directory") if x]
+    if run.get("read_only") and ((head and run.get("head0") and head.group(1) != run["head0"]) or re.search(r"dirty [1-9]", git)):
+        res["attention"].append(f"the role {run.get('role') or 'read-only'} must change nothing, but the directory changed (new commit or uncommitted files)")
+    if run.get("review_of"):
+        v = re.findall(r"^[ \t>*`_]*VERDICT:[*`_ \t]*(pass|fail)\b", report, re.M | re.I)
+        run["verdict"] = res["verdict"] = v[-1].lower() if v else None
+        if res["verdict"] != "pass":  # a review that did not finish is not a pass
+            res["attention"].append(f"review of {run['review_of']}: " + ("VERDICT fail, see the findings" if v else "no VERDICT line: counts as not passed"))
+    if run.get("over"):
+        res["attention"].append(f"the worker used up its budget ({(run.get('budget') or {}).get('text', '?')}) and was told to stop"
+                                + ("; its pane was closed" if run.get("over_closed") else ""))
+    try:
+        res["tokens"] = tokens_of(rex, run)
+    except SystemExit:
+        res["tokens"] = None
     return res
+
+
+# Runs on the host (python3): what the worker's own transcripts say it used since T0, per model. Claude Code: its
+# session files for DIR (main, subagents, and advisor calls inside the main turns); Codex: its rollout files for DIR.
+TOKENS_PY = r"""
+import glob, json, os, re, sys, datetime
+d, t0 = sys.argv[1], float(sys.argv[2])
+tot = {}
+def add(kind, model, i=0, cw=0, cr=0, o=0):
+    k = tot.setdefault(kind + " " + (model or "?"), [0, 0, 0, 0])
+    for n, v in enumerate((i, cw, cr, o)):
+        k[n] += int(v or 0)
+def when(o):
+    try:
+        return datetime.datetime.fromisoformat(str(o.get("timestamp", "")).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0
+home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+proj = os.path.join(home, "projects", re.sub(r"[^A-Za-z0-9]", "-", d))
+for f in glob.glob(proj + "/*.jsonl") + glob.glob(proj + "/*/subagents/*.jsonl"):
+    if os.path.getmtime(f) < t0:
+        continue
+    kind, seen = ("sub" if "/subagents/" in f else "main"), set()
+    for line in open(f, errors="replace"):
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        m = o.get("message")
+        if not isinstance(m, dict) or not isinstance(m.get("usage"), dict) or when(o) < t0 or m.get("id") in seen or m.get("model") == "<synthetic>":
+            continue
+        seen.add(m.get("id"))
+        u = m["usage"]
+        add(kind, m.get("model"), u.get("input_tokens"), u.get("cache_creation_input_tokens"), u.get("cache_read_input_tokens"), u.get("output_tokens"))
+        for it in u.get("iterations") or []:
+            if isinstance(it, dict) and it.get("type") == "advisor_message":
+                add("advisor", it.get("model"), it.get("input_tokens"), it.get("cache_creation_input_tokens"), it.get("cache_read_input_tokens"), it.get("output_tokens"))
+for f in glob.glob(os.path.expanduser("~/.codex/sessions/*/*/*/rollout-*.jsonl")):
+    if os.path.getmtime(f) < t0:
+        continue
+    cwd, model, last = None, None, None
+    for line in open(f, errors="replace"):
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        pl = o.get("payload") or {}
+        if o.get("type") == "session_meta":
+            cwd = pl.get("cwd")
+        elif o.get("type") == "turn_context":
+            model = pl.get("model") or model
+        elif pl.get("type") == "token_count" and isinstance(pl.get("info"), dict):
+            last = pl["info"].get("total_token_usage") or last
+    if cwd and os.path.realpath(cwd) == os.path.realpath(d) and last:
+        cached = last.get("cached_input_tokens") or 0
+        add("codex", model, (last.get("input_tokens") or 0) - cached, 0, cached, last.get("output_tokens"))
+print("@@TOKENS " + json.dumps(tot))
+"""
+
+
+def tokens_of(rex, run):
+    """{'main claude-sonnet-5-5': [input, cache_write, cache_read, output], ...} since the worker started; None if unknown."""
+    d = run.get("real") or run["dir"]
+    _, out = rex.sh(f"command -v python3 >/dev/null 2>&1 || exit 0; python3 - {shlex.quote(d)} {float(run.get('t0') or 0) - 5:.0f} <<'@@PYEOF'\n{TOKENS_PY}\n@@PYEOF")
+    m = re.search(r"@@TOKENS (\{.*\})", out)
+    try:
+        t = json.loads(m.group(1)) if m else None
+    except ValueError:
+        return None
+    return t if isinstance(t, dict) and t else None
+
+
+def fresh(tokens):
+    """Fresh tokens (input, cache writes, output; cache reads are cheap and not counted), what --budget counts."""
+    return sum(v[0] + v[1] + v[3] for v in (tokens or {}).values() if isinstance(v, list) and len(v) == 4)
+
+
+def tokens_line(tokens):
+    if not tokens:
+        return "tokens: unknown (no transcript found on the host)"
+    k = lambda n: f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(n)
+    label = {"main": "", "sub": "subagents ", "advisor": "advisor ", "codex": ""}
+    parts = [f"{label.get(key.split(' ', 1)[0], '')}{key.split(' ', 1)[-1]} {k(v[0] + v[1])} in + {k(v[2])} cached, {k(v[3])} out"
+             for key, v in sorted(tokens.items(), key=lambda kv: -fresh({0: kv[1]}))]
+    return f"tokens: {k(fresh(tokens))} fresh · " + " · ".join(parts)
 
 
 SECTIONS = ("CHANGED", "OPEN")
@@ -1337,7 +1583,8 @@ def run_json(run, res, note=None):
             "worker_git": [oneline(x, 300) for x in res["git"].splitlines()] if done else None,
             "verify_exit": res["verify_rc"] if done else None,
             "worker_verify_output": clean(res["verify_tail"]) if done and res["verify_rc"] not in ("0", "none") else "",
-            "worker_report": res["report"] if done else None, "note": note}
+            "worker_report": res["report"] if done else None, "tokens": res.get("tokens") if done else None,
+            "verdict": res.get("verdict"), "role": run.get("role"), "note": note}
 
 
 def show(run, res, brief=False):
@@ -1364,6 +1611,7 @@ def show(run, res, brief=False):
         if res.get("question") and res["state"] not in ("blocked", "error"):
             print("question:\n" + data(clean(res["question"])))
         print("git: " + " · ".join(oneline(x, 300) for x in res["git"].splitlines()))
+        print(tokens_line(res.get("tokens")))
         if res["verify_rc"] == "none":
             print("verify: not run (no --verify given): nothing here shows the work passes its checks")
         else:
@@ -1433,7 +1681,7 @@ def collect(rex, policy, timeout, only=None, rid=None, brief=False, as_json=Fals
                     pass
             if res["state"] == "done":
                 res.update(finish(rex, r))
-                scr = "" if res["report"] else rex.screen(r["block"], 40)
+                scr = "" if res["report"] or r.get("over_closed") else rex.screen(r["block"], 40)
                 q, p = asks(scr), paused(scr)
                 if p and p[0] == "limit":
                     res["attention"].append(f"the worker stopped at the usage limit ({p[1]}): after the reset, "
@@ -1634,6 +1882,10 @@ def cmd_send(rex, a):
             "then close it or start a new one", EXIT["gone"])
     if dialog_open(rex.screen(a.block, 40)):
         die(f"not sent: a dialog is open on the worker's screen although it reports {state}; look with `rex-crew screen {a.block}`", EXIT["blocked"])
+    typed = typed_in_box(rex.html(a.block)) if rec.get("app", "claude-code") == "claude-code" else ""
+    if typed:  # a person is typing there: our text would be appended to theirs and sent with it
+        die(f"not sent: the worker's input box already holds typed text ({oneline(typed, 60)!r}), probably a person at the pane. "
+            f"Nothing was typed; try again once the box is empty", EXIT["blocked"])
     # A long or multi-line message goes in as one bracketed paste: typed raw, Claude Code takes it as a paste in parts and
     # the Return can come before the end, and a line break would submit early (reported on Rex's Discord, 15.11.2026).
     pasted = len(text.encode()) > 800 or "\n" in text
@@ -1745,6 +1997,29 @@ def notify(sock, text):
         s.close()
 
 
+def reset_at(text, now):
+    """'resets 3pm', 'resets 3:05 PM (Europe/Berlin)', 'resets 15:00' -> the next such moment as epoch seconds, or None."""
+    m = re.search(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b(?:\s*\(([A-Za-z_]+/[A-Za-z_/]+)\))?", text or "", re.I)
+    if not m or re.search(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\b|\d{4}-\d{2}", text, re.I):
+        return None  # a reset on another day: not guessed
+    h, mi, ap = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower()
+    if ap:
+        h = h % 12 + (12 if ap == "pm" else 0)
+    if h > 23 or mi > 59:
+        return None
+    try:
+        import zoneinfo
+        tz = zoneinfo.ZoneInfo(m.group(4)) if m.group(4) else None
+    except Exception:  # unknown zone name or no tz database: local time
+        tz = None
+    import datetime
+    base = datetime.datetime.fromtimestamp(now, tz)
+    t = base.replace(hour=h, minute=mi, second=0, microsecond=0)
+    if t.timestamp() <= now:
+        t += datetime.timedelta(days=1)
+    return t.timestamp()
+
+
 def watch_events(rex, runs, memo, now):
     """What is new about the open workers since the last look, as (key, line). Read only: nothing is pressed, nothing
     in the ledger changes. A line names the worker and the command that shows more; never the worker's own text."""
@@ -1771,6 +2046,9 @@ def watch_events(rex, runs, memo, now):
                 p = paused(scr)
                 if p and p[0] == "job":
                     continue  # its own background job starts its next turn
+                if p and p[0] == "limit" and m.get("resume") is None:
+                    t = reset_at(p[1], now)
+                    m["resume"] = t + 90 if t else 0  # 0: time not known, never automatic
                 ends = (f" at the usage limit ({p[1]})" if p else
                         " and its last words end with a question (it may wait for you)" if asks(scr) else "")
                 out.append((f"done:{b}:{m['t0']}", f"worker {name} finished its turn{ends}: `rex-crew collect {name}`"))
@@ -1782,6 +2060,22 @@ def watch_events(rex, runs, memo, now):
             out.append((f"error:{b}:{m['t0']}", f"worker {name} reports an error: `rex-crew collect {name}`"))
         elif state == "none" and age > 60 and not m["seen"]:
             out.append((f"silent:{b}:{m['t0']}", f"worker {name} has reported nothing since it started (a startup dialog?): `rex-crew collect {name}`"))
+    return out
+
+
+def continue_after_limit(rex, runs, memo, now):
+    """Workers that stopped at the usage limit get `continue` once the limit has reset (watch --continue-after-limit)."""
+    out = []
+    for r in runs:
+        m = memo.get(r.get("block"))
+        if not m or not m.get("resume") or now < m["resume"]:
+            continue
+        m["resume"] = 0  # once: a second limit in the same turn is a person's call
+        try:
+            cmd_send(rex, argparse.Namespace(block=r["block"], force=False, text=["continue"]))
+            out.append(f"worker {r['name']}: its usage limit has reset, so it was told to continue")
+        except SystemExit:
+            out.append(f"worker {r['name']}: its usage limit has reset, but `continue` could not be sent: `rex-crew screen {r['block']}`")
     return out
 
 
@@ -1825,6 +2119,8 @@ def cmd_watch(rex, a):
             print("no open workers left in this session: watch ends", flush=True)
             return
         lines = []
+        if a.continue_after_limit:
+            lines += continue_after_limit(rex, runs, memo, now)
         for key, line in watch_events(rex, runs, memo, now):
             if key in told:
                 continue
@@ -1845,6 +2141,18 @@ def cmd_watch(rex, a):
             print(f"watch: {a.timeout}s are over; workers still open: " + ", ".join(r["name"] for r in mine(rex)), flush=True)
             sys.exit(EXIT["timeout"])
         time.sleep(a.interval)
+
+
+def cmd_roles(rex, a):
+    if a.role:
+        with open(load_role(a.role)["path"], encoding="utf-8") as f:
+            print(f.read().rstrip())
+        return
+    for name, path in sorted(role_files().items()):
+        meta = load_role(name)["meta"]
+        how = " ".join(x for x in (meta.get("agent", "claude"), meta.get("model", ""), "read-only" if meta.get("read_only") == "true" else "",
+                                    f"budget {meta['budget']}" if meta.get("budget") else "") if x)
+        print(f"{name:<12} {how:<34} {meta.get('description', '')}" + ("" if path.startswith(ROLE_DIRS[1]) else f"   ({path})"))
 
 
 def cmd_screen(rex, a):
@@ -2003,8 +2311,9 @@ def cmd_session(rex, a):
 
 # ---- fanout and integrate ----------------------------------------------------------------------------
 
-PLAN_KEYS = {"repo", "base", "copy", "agent", "agent_args", "claude_args", "codex_hooks", "verify", "verify_timeout", "trust", "preamble", "workers", "subagent_model", "advisor"}
-WORKER_KEYS = ("name", "task", "task_file", "agent", "agent_args")
+PLAN_KEYS = {"repo", "base", "copy", "agent", "agent_args", "claude_args", "codex_hooks", "verify", "verify_timeout", "trust", "preamble", "workers",
+             "subagent_model", "advisor", "role", "budget"}
+WORKER_KEYS = ("name", "task", "task_file", "agent", "agent_args", "role", "budget")
 
 def load_plan(path):
     """The plan, checked completely before anything is created: a typo must not become half a fan-out."""
@@ -2043,9 +2352,9 @@ def load_plan(path):
         bad('"agent_args" (or "claude_args") must be a list of strings, one per argument')
     if p.setdefault("codex_hooks", None) not in (None, *CODEX_HOOKS):
         bad('"codex_hooks" must be "skip" or "trust" (or left out: a person decides)')
-    for k in ("subagent_model", "advisor"):
+    for k in ("subagent_model", "advisor", "role", "budget"):
         if p.setdefault(k, None) is not None and not isinstance(p[k], str):
-            bad(f'"{k}" must be a model alias or ID (a string)')
+            bad(f'"{k}" must be a string')
     if p.setdefault("verify", None) is not None and not (isinstance(p["verify"], str) and p["verify"].strip()):
         bad('"verify" must be a shell command (a non-empty string); leave it out for no check')
     vt = p.setdefault("verify_timeout", 600)
@@ -2081,6 +2390,13 @@ def load_plan(path):
                 bad(f'worker {n}: "agent_args" must be a list of strings, one per argument')
         else:  # the plan's arguments are for the plan's agent: another kind of worker would not understand them
             w["agent_args"] = p["agent_args"] if w["agent"] == p["agent"] else []
+        for k in ("role", "budget"):
+            if w.setdefault(k, p[k]) is not None and not isinstance(w[k], str):
+                bad(f'worker {n}: "{k}" must be a string')
+        if w["role"]:
+            load_role(w["role"])  # an unknown role stops the whole plan now, not half way through
+        if w["budget"]:
+            parse_budget(w["budget"], f"worker {n}: budget")
         if n in seen:
             bad(f"name {n} appears twice")
         seen.add(n)
@@ -2154,7 +2470,8 @@ def cmd_fanout(rex, a):
             ns = argparse.Namespace(name=w["name"], dir=path, task=None, task_bytes=w["body"], verify=plan["verify"],
                                     verify_timeout=plan["verify_timeout"], trust=plan["trust"], keep=False, preamble_bytes=pre,
                                     agent=w["agent"], codex_hooks=plan["codex_hooks"] if w["agent"] == "codex" else None,
-                                    subagent_model=plan["subagent_model"], advisor=plan["advisor"] if w["agent"] == "claude" else None)
+                                    subagent_model=plan["subagent_model"], advisor=plan["advisor"] if w["agent"] == "claude" else None,
+                                    role=w["role"], budget=w["budget"])
             runs.append(start(rex, ns, w["agent_args"]))
     except BaseException as e:  # die() raises SystemExit; Ctrl-C too: leave nothing behind
         fanout_undo(rex, repo, made, runs, inflight)
@@ -2195,6 +2512,54 @@ def watched(cmd, vt, m):
             f"echo {m}VOUT; tail -n 15 \"$vf\" | tail -c 4000 | awk '{{gsub(/@@/,\"@ @\"); print}}'; rm -f \"$vf\" \"$vf.to\"; echo {m}VRC $vrc; ")
 
 
+REVIEW_TASK = """Review the commits of branch {branch} that are not in {base}:
+`git log --oneline {base}..HEAD` and `git diff {base}...HEAD`. The branch tip is {tip}.
+The worker that wrote them was asked to do this:
+
+{task}
+"""
+
+
+def cmd_review(rex, a):
+    """A fresh reviewer for a finished worker's branch, in the worker's own checkout: a new pane every time, so a second
+    round never anchors on the first. integrate --require-review merges only branches whose current tip passed."""
+    refuse_if_stopped("review")
+    done = [r for r in mine(rex, None) if r["name"] == a.name and not r.get("review_of")]
+    if not done:
+        die(f"no worker named {a.name} in this session (see: rex-crew runs)", USAGE)
+    w = done[-1]
+    if w["state"] in LIVE + ("starting",):
+        die(f"{a.name} is still {w['state']}: collect it first, then review", USAGE)
+    name = a.as_name or (a.name[:29] + "-rv")
+    check_name(name)
+    base = a.base or w.get("head0")
+    if not base:
+        die(f"where {a.name}'s work starts is not on record: give --base REF (the branch it will be merged into)", USAGE)
+    d = shlex.quote(w["dir"])
+    rc, out = rex.sh(f"cd -- {d} || exit 97; echo \"@@TIP $(git rev-parse HEAD) $(git branch --show-current)\"; "
+                     f"git rev-parse -q --verify {shlex.quote(base + '^{commit}')} >/dev/null && echo @@BASEOK; "
+                     f"[ -f .rex-crew/task-{a.name}.md ] && head -c 4000 .rex-crew/task-{a.name}.md")
+    tip = re.search(r"@@TIP ([0-9a-f]{7,64}) ?(\S*)", out)
+    if rc == 97 or not tip:
+        die(f"cannot read {a.name}'s checkout {w['dir']} on the host", EXIT["error"])
+    if "@@BASEOK" not in out:
+        die(f"--base {base!r} is not a commit in {w['dir']}", USAGE)
+    task = out.split("@@BASEOK", 1)[-1].split("## Report protocol", 1)[0].strip() or "(its task file is gone)"
+    body = REVIEW_TASK.format(branch=tip.group(2) or "HEAD", base=base, tip=tip.group(1), task=task).encode()
+    ns = argparse.Namespace(name=name, dir=w["dir"], task=None, task_bytes=body, verify=None, verify_timeout=600, trust=False,
+                            keep=False, preamble=None, agent=a.agent, codex_hooks=None, subagent_model=None, advisor=None,
+                            role=a.role, budget=None, read_only=True, review_of=a.name)
+    run = start(rex, ns, a.agent_args)
+    print(f"started {run['name']} ({a.role}) on {a.name}'s branch at {tip.group(1)[:12]}   block: {run['block']}"
+          f"\nnext: rex-crew collect {run['name']}")
+
+
+def review_passed(rex, name, tip):
+    """Has the branch tip TIP of worker NAME passed a review of this session? (verdict pass, on exactly this tip)"""
+    rv = [r for r in mine(rex, None) if r.get("review_of") == name]
+    return bool(rv) and rv[-1].get("verdict") == "pass" and (rv[-1].get("head0") or "") == tip
+
+
 def cmd_integrate(rex, a):
     names = a.names
     for n in names:
@@ -2222,6 +2587,13 @@ def cmd_integrate(rex, a):
     errs = preflight(rex, pre, a.repo, m)
     if errs:
         die("nothing was merged: " + "; ".join(errs), EXIT["blocked"])
+    if a.require_review:
+        _, out = rex.sh(f"cd -- {repo} || exit 97; " + "".join(f"echo \"@@TIP {b} $(git rev-parse refs/heads/{b})\"; " for b in brs))
+        tips = dict(re.findall(r"@@TIP (\S+) ([0-9a-f]{7,64})", out))
+        bad = [n for n, b in zip(names, brs) if not review_passed(rex, n, tips.get(b, "?"))]
+        if bad:
+            die("nothing was merged: no passing review of the current branch tip for " + ", ".join(bad)
+                + ": `rex-crew review NAME`, then collect it (a review of an older tip does not count)", EXIT["blocked"])
     vt, stopped, empty = int(a.verify_timeout), None, []
     for i, br in enumerate(brs):
         m = f"@@{os.urandom(6).hex()}"
@@ -2380,7 +2752,11 @@ def main():
         q.add_argument("--verify-timeout", type=int, default=600, help="seconds the verify command may run before it is killed (default 600)")
         q.add_argument("--keep", action="store_true", help="leave the worker's pane open after it finishes")
         q.add_argument("--preamble", metavar="FILE", help="standing instructions appended to the task (before the report protocol)")
-        q.add_argument("--agent", choices=AGENTS, default="claude", help="which agent the worker is: claude (Claude Code, default) or codex (Codex CLI)")
+        q.add_argument("--agent", choices=AGENTS, default=None, help="which agent the worker is: claude (Claude Code, default) or codex (Codex CLI)")
+        q.add_argument("--role", metavar="ROLE", help="a named role (`rex-crew roles`): standing instructions put before the task, plus the role's "
+                       "agent, model, subagent model, advisor and budget wherever the command line gives none")
+        q.add_argument("--budget", metavar="LIMIT", help="time (30m, 2h) or fresh tokens (500k, 2M) the worker may use; then it is told to stop "
+                       "and write its report, and closed 5 minutes later. Enforced while collect or watch runs")
         q.add_argument("--codex-hooks", choices=sorted(CODEX_HOOKS), metavar="skip|trust", help="answer Codex's 'Hooks need review' dialog in advance: "
                        "skip = continue without trusting (key 3), trust = trust all (key 2); default: hand it back to a person")
         q.add_argument("--subagent-model", metavar="MODEL", help="cheap subagents: every subagent the worker opens runs on MODEL. claude (e.g. haiku): forced, "
@@ -2430,6 +2806,8 @@ def main():
     wa.add_argument("--interval", type=int, default=15, help="seconds between two looks (default 15)")
     wa.add_argument("--waiting-after", type=int, default=20, metavar="SECS", help="tell about a waiting worker only once its prompt is open this long (default 20)")
     wa.add_argument("--timeout", type=int, default=8 * 3600, help="stop after this many seconds (default 8 hours)"); wa.set_defaults(fn=cmd_watch)
+    wa.add_argument("--continue-after-limit", action="store_true", help="a worker that stopped at the usage limit gets `continue` 90 s after "
+                    "the reset time it showed (once; a reset on another day is left to you)")
     sc = sub.add_parser("screen", help="the last visible lines of a worker's pane")
     sc.add_argument("block"); sc.add_argument("lines", nargs="?", type=int, default=25)
     sc.set_defaults(fn=cmd_screen)
@@ -2445,6 +2823,8 @@ def main():
     cl = sub.add_parser("close", help="close a worker's pane"); cl.add_argument("block"); cl.add_argument("--force", action="store_true", help="act on a pane rex-crew did not start (only one the user named explicitly)"); cl.set_defaults(fn=cmd_close)
     dr = sub.add_parser("doctor", help="is the host ready (agents, Rex's Claude Code hook, resume rule), and which live workers come back after a Rex restart; exit 1 if anything is not")
     dr.set_defaults(fn=cmd_doctor)
+    ro = sub.add_parser("roles", help="the named roles a worker can take (--role): yours in ~/.config/rex-crew/roles, then the shipped ones")
+    ro.add_argument("role", nargs="?", help="print this role's file"); ro.set_defaults(fn=cmd_roles)
     ss = sub.add_parser("session", help="print the id of the session with this label, creating it if needed")
     ss.add_argument("label"); ss.set_defaults(fn=cmd_session)
 
@@ -2456,7 +2836,16 @@ def main():
     ig.add_argument("repo", help="repository on the host"); ig.add_argument("names", nargs="+", metavar="NAME")
     ig.add_argument("--verify", help="shell command run in REPO after each merge; a failure undoes that merge and stops")
     ig.add_argument("--verify-timeout", type=int, default=600, help="seconds the verify command may run before it is killed (default 600)")
+    ig.add_argument("--require-review", action="store_true", help="merge nothing unless every branch's current tip passed `rex-crew review`")
     ig.set_defaults(fn=cmd_integrate)
+    rv = sub.add_parser("review", help="a fresh reviewer (a new pane, read-only role) on a finished worker's branch; collect it like any worker",
+                        epilog="everything after a bare -- goes to the reviewer's agent", formatter_class=raw)
+    rv.add_argument("name", help="the finished worker whose branch is reviewed")
+    rv.add_argument("--role", default="reviewer", help="the reviewer's role (default reviewer; e.g. security)")
+    rv.add_argument("--agent", choices=AGENTS, default=None, help="override the role's agent: a second opinion from the other agent")
+    rv.add_argument("--base", help="review the commits after this ref (default: where the worker started)")
+    rv.add_argument("--as", dest="as_name", metavar="NAME", help="the reviewer's name (default NAME-rv); give another for a second reviewer")
+    rv.set_defaults(fn=cmd_review)
 
     a = p.parse_args(argv)
     a.agent_args = agent_args
@@ -2465,7 +2854,7 @@ def main():
             p.error(f"the following arguments are required: {literal[0]}")
         setattr(a, literal[0], literal[1])
     session = a.session or (None if a.host else os.environ.get("REX_SESSION") or own_session())
-    if not session and a.cmd not in ("session", "runs"):
+    if not session and a.cmd not in ("session", "runs", "roles"):
         die("no session: pass -s, set REX_CREW_SESSION, or run `rex-crew -S HOST session LABEL`", USAGE)
     rex = Rex(a.host, session)
     if getattr(a, "block", None):
