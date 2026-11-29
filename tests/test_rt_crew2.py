@@ -247,6 +247,43 @@ class Crew2(Base):
         self.assertIsNone(self.mod.tick(r, run, pol))  # idle on one look can be a gap between two steps
         self.assertEqual(self.mod.tick(r, run, pol), {"state": "done"})
 
+    def test_codex_defaults_yield_to_the_workers_own_arguments(self):
+        d = self.mod.codex_defaults
+        self.assertEqual(d([], False, False, None), (["--no-daemon", "--disable", "hooks", "-s", "workspace-write", "-a", "never"], []))
+        self.assertEqual(d([], True, True, None), (["--no-daemon", "--disable", "hooks"], ["-s", "read-only"]))
+        self.assertEqual(d(["-s", "danger-full-access", "-a", "on-request"], False, False, "trust"), (["--no-daemon"], []))
+        self.assertEqual(d(["--yolo"], False, False, None)[0], ["--no-daemon", "--disable", "hooks"])
+
+    def test_codex_exec_worker_runs_without_a_screen_and_ends_with_its_exit_file(self):
+        d = self.workdir("w1")
+        self.script("w1")
+        self.assertEqual(self.cli("start", "w1", d, self.task, "--agent", "codex", "--codex-exec", "--role", "explorer")[0], 0)
+        line = json.dumps(self.fake()["blocks"])
+        self.assertIn("codex --no-daemon --disable hooks exec --json -s read-only", line)
+        self.assertIn("-o .rex-crew/report-w1.md", line)
+        self.assertIn("echo $? > .rex-crew/exit-w1", line)
+        self.assertNotIn("exec codex", line)
+        self.assertIn("end with your report as your final message", self.task_of(d, "w1"))
+        self.assertEqual(self.cli("send", self.block_of("w1"), "hi")[0], 6)
+        code, out, _ = self.cli("collect", "w1", "--timeout", "0")
+        self.assertEqual(code, 3, out)  # no exit file yet: still working
+        self.report(d, "w1", "STATUS: done\nCHANGED: x\n")
+        with open(f"{d}/.rex-crew/exit-w1", "w") as f:
+            f.write("0\n")
+        code, out, err = self.cli("collect", "w1")
+        self.assertEqual(code, 0, out + err)
+
+    def test_codex_exec_failure_is_unclean(self):
+        d = self.workdir("w1")
+        self.script("w1")
+        self.cli("start", "w1", d, self.task, "--agent", "codex", "--codex-exec")
+        self.report(d, "w1", "STATUS: done\nCHANGED: x\n")
+        with open(f"{d}/.rex-crew/exit-w1", "w") as f:
+            f.write("1\n")
+        code, out, _ = self.cli("collect", "w1")
+        self.assertEqual(code, 1, out)
+        self.assertIn("codex exec exited with status 1", out)
+
 
 if __name__ == "__main__":
     unittest.main()

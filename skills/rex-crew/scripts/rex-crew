@@ -33,6 +33,12 @@ usually pass without waiting. Wrapped in `sh -c '...'`, with `<( )`, `$( )` or b
 (`VAR=x cmd`) or with a redirect other than `2>&1`, even a harmless read waits for a human: write it plainly instead.
 """
 
+REPORT_PROTOCOL_EXEC = REPORT_PROTOCOL.replace(
+    "When you are finished, or cannot continue, write the file `{report}` as your very last action:",
+    "When you are finished, or cannot continue, end with your report as your final message (it is saved as `{report}`\n"
+    "for the orchestrator; do not write that file yourself), in exactly this form:")
+
+
 def read_preamble(path):
     """The orchestrator's standing instructions, read before anything is created: a bad file is a clear exit 2."""
     try:
@@ -141,7 +147,7 @@ def oneline(text, n):
 
 SELF = os.environ.get("REX_BLOCK", "")
 LEDGER = os.path.expanduser(os.environ.get("REX_CREW_STATE", "~/.local/state/rex-crew/runs.json"))
-VERSION = "0.2.0-beta"
+VERSION = "0.3.0-beta"
 # While this file exists, every rex call is appended to it (`touch` turns it on, `rm` off): for bug reports.
 DEBUG_LOG = os.path.join(os.path.dirname(LEDGER), "debug.log")
 STOP = os.path.join(os.path.dirname(LEDGER), "stop")  # the emergency stop: while it exists nothing is typed, approved or started
@@ -1123,8 +1129,35 @@ def enforce_budget(rex, run, state):
     return {"state": "done"}
 
 
+def exec_tick(rex, run):
+    """A `codex exec` worker has no screen to read and reports no status: it is done when its exit file appears."""
+    now = time.time()
+    if run.get("budget"):
+        over = enforce_budget(rex, run, "working")
+        if over:
+            return over
+    if now - run.get("exec_checked", 0) < 8:
+        return None
+    run["exec_checked"], run["seen"] = now, True
+    _, out = rex.sh(f"cd -- {shlex.quote(run['dir'])} || exit 97; f=.rex-crew/exit-{run['name']}; "
+                    f"[ -f \"$f\" ] && [ ! -L \"$f\" ] && echo \"@@EXIT $(head -c 12 \"$f\")\"; echo @@OK")
+    if "@@OK" not in out:
+        if rex.alive(run["block"]) is False:
+            return {"state": "gone"}
+        return None
+    m = re.search(r"@@EXIT (\d+)", out)
+    if m:
+        run["exec_rc"] = int(m.group(1))
+        return {"state": "done"}
+    if rex.alive(run["block"]) is False:  # the pane was closed before codex wrote its exit status
+        return {"state": "gone"}
+    return None
+
+
 def tick(rex, run, policy):
     """Look at one worker once. Returns None while it works, or a result dict when it stops."""
+    if run.get("codex_exec"):
+        return exec_tick(rex, run)
     approve, never = policy
     rec = rex.status(run["block"])
     state, age = rec.get("state", "none"), time.time() - run["t0"]
@@ -1215,6 +1248,25 @@ def tick(rex, run, policy):
     return None
 
 
+def codex_defaults(agent_args, read_only, exec_mode, hooks):
+    """What every Codex worker gets unless its own arguments say otherwise: no shared daemon (its feature settings
+    caused a startup dialog), hooks off (no 'Hooks need review' dialog) unless --codex-hooks asks for them, a sandbox
+    instead of approval prompts nobody sees (read-only for a read-only role in exec mode, else the worktree), and in the
+    interactive mode no approval prompts at all: a command the sandbox refuses fails back to Codex."""
+    has = lambda *opts: any(x in opts or any(x.startswith(o + "=") for o in opts if o.startswith("--")) for x in agent_args)
+    top, sub = [], []
+    if not has("--no-daemon"):
+        top.append("--no-daemon")
+    if not hooks and not has("--enable", "--disable"):
+        top += ["--disable", "hooks"]
+    free = has("--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto")
+    if not free and not has("-s", "--sandbox"):
+        (sub if exec_mode else top).extend(["-s", "read-only" if read_only and exec_mode else "workspace-write"])
+    if not exec_mode and not free and not has("-a", "--ask-for-approval"):
+        top += ["-a", "never"]
+    return top, sub
+
+
 def with_settings(agent_args, env):
     """AGENT_ARGS with ENV merged into the env of its --settings JSON (or one added): claude reads only one --settings.
     A --settings that names a file cannot be merged here (it is on the host): exit 6."""
@@ -1294,6 +1346,7 @@ def start(rex, a, agent_args):
                  "host": rex.host or "", "session": rex.session, "block": "", "state": "starting", "t0": time.time(),
                  "verify": a.verify, "verify_timeout": a.verify_timeout, "trust": a.trust, "keep": a.keep,  # what 'strays --adopt' needs
                  "agent": agent, "codex_hooks": hooks, "started": time.strftime("%Y-%m-%d %H:%M"),
+                 "codex_exec": agent == "codex" and bool(getattr(a, "codex_exec", False)),
                  "role": getattr(a, "role", None), "read_only": bool(getattr(a, "read_only", False)), "budget": budget,
                  "review_of": getattr(a, "review_of", None),
                  "task_head": getattr(a, "task_text", "")}  # what a reviewer is told the worker was asked
@@ -1308,7 +1361,8 @@ def start(rex, a, agent_args):
 
 def launch(rex, a, agent_args, task, claim):
     agent = claim["agent"]
-    task += REPORT_PROTOCOL.format(report=f".rex-crew/report-{a.name}.md").encode()
+    exec_mode = agent == "codex" and bool(getattr(a, "codex_exec", False))
+    task += (REPORT_PROTOCOL_EXEC if exec_mode else REPORT_PROTOCOL).format(report=f".rex-crew/report-{a.name}.md").encode()
     b64, d = base64.b64encode(task).decode(), shlex.quote(a.dir)
     # .rex-crew/ holds task and report; keep it out of git without touching the repo's files.
     # Rex limits one request to 64 KiB, so a long task travels in pieces.
@@ -1316,7 +1370,8 @@ def launch(rex, a, agent_args, task, claim):
     for i in range(0, len(b64), step):
         # a directory a worker used before may hold planted symlinks: never write through them
         pre = (have_agent(agent) + "if [ -L .rex-crew ]; then echo '@@LINK .rex-crew is a symlink'; exit 1; fi; "
-               f"mkdir -p .rex-crew && rm -f .rex-crew/report-{a.name}.md .rex-crew/task-{a.name}.b64 .rex-crew/task-{a.name}.md && "
+               + (f"( export PATH=\"{HOST_PATH}:$PATH\"; codex login status ) >/dev/null 2>&1 || {{ echo @@NOLOGIN; exit 1; }}; " if agent == "codex" else "")
+               + f"mkdir -p .rex-crew && rm -f .rex-crew/report-{a.name}.md .rex-crew/exit-{a.name} .rex-crew/task-{a.name}.b64 .rex-crew/task-{a.name}.md && "
                "x=$(git rev-parse --git-common-dir 2>/dev/null) && { grep -qx '.rex-crew/' \"$x/info/exclude\" 2>/dev/null || [ -L \"$x/info/exclude\" ] || echo '.rex-crew/' >> \"$x/info/exclude\"; }; ") if i == 0 else ""
         post = f" && base64 -d < .rex-crew/task-{a.name}.b64 > .rex-crew/task-{a.name}.md && rm .rex-crew/task-{a.name}.b64" if i + step >= len(b64) else ""
         head = "echo \"@@HEAD $(git rev-parse HEAD 2>/dev/null) $(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')\"; " if i == 0 else ""
@@ -1324,6 +1379,9 @@ def launch(rex, a, agent_args, task, claim):
         h = re.search(r"@@HEAD ([0-9a-f]{7,64}) (\d+)", out)
         if h:
             claim["head0"], claim["dirty0"] = h.group(1), int(h.group(2))
+        if "@@NOLOGIN" in out:
+            die("codex on the host is not logged in (`codex login status` failed there, with the PATH the worker gets): "
+                "log in on the host once, then start again. Nothing was started", EXIT["error"])
         if "@@NOAGENT" in out:
             die(f"{agent} is not installed on the host (not found on its PATH, which includes ~/.local/bin and /opt/homebrew/bin): nothing was started", EXIT["error"])
         if "@@LINK" in out:
@@ -1338,7 +1396,13 @@ def launch(rex, a, agent_args, task, claim):
         agent_args = with_settings(agent_args, {"CLAUDE_CODE_SUBAGENT_MODEL": sub, "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
                                                 "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH": "1"})
     if agent == "codex":  # `codex [OPTIONS] PROMPT`; a variadic option (--image) would swallow the prompt: `--` ends the options
-        words = (" ".join(shlex.quote(x) for x in agent_args) + " -- " if agent_args else "") + shlex.quote(prompt)
+        top, sub_ = codex_defaults(agent_args, bool(getattr(a, "read_only", False)), exec_mode, getattr(a, "codex_hooks", None))
+        q = lambda xs: " ".join(shlex.quote(x) for x in xs)
+        if exec_mode:  # no screen, no dialogs: JSON events to a file, the final message is the report, the exit status is kept
+            words = (q(top) + " exec --json " + q(sub_ + agent_args) + f" -o .rex-crew/report-{a.name}.md -- " + shlex.quote(prompt)
+                     + f" > .rex-crew/events-{a.name}.jsonl 2>&1; echo $? > .rex-crew/exit-{a.name}")
+        else:
+            words = q(top + agent_args) + " -- " + shlex.quote(prompt)
     else:  # The prompt goes first: --allowedTools is variadic and would swallow it.
         words = shlex.quote(prompt) + " " + " ".join(shlex.quote(x) for x in agent_args)
     # Cheap subagents: every subagent the worker opens runs on this model (forced, so the worker cannot pick a
@@ -1346,7 +1410,7 @@ def launch(rex, a, agent_args, task, claim):
     # in the host's ~/.claude/settings.json beats the process environment, the command line beats both.
     # The advisor: a stronger model the worker consults.
     words += f" --advisor {adv}" if adv else ""
-    line = (f"export PATH=\"{HOST_PATH}:$PATH\"; cd -- " + d + f" && exec {agent} " + words)
+    line = (f"export PATH=\"{HOST_PATH}:$PATH\"; cd -- " + d + (f" && {agent} " if exec_mode else f" && exec {agent} ") + words)
     try:
         rex_out = ""
         p = rex.call("run", "-s", rex.session, "--label", a.name, "--keep-open", "--focus=false", "--json", "--", "sh", "-c", line)
@@ -1445,6 +1509,8 @@ def finish(rex, run):
         if res["verdict"] != "pass":  # a review that did not finish, or changed what it reviewed, is not a pass
             res["attention"].append(f"review of {run['review_of']}: " + ("the reviewer changed the directory: counts as not passed" if changed
                                     else "VERDICT fail, see the findings" if v else "no VERDICT line: counts as not passed"))
+    if run.get("codex_exec") and run.get("exec_rc"):
+        res["attention"].append(f"codex exec exited with status {run['exec_rc']}: its events are in {run['dir']}/.rex-crew/events-{run['name']}.jsonl")
     if run.get("over"):
         res["attention"].append(f"the worker used up its budget ({(run.get('budget') or {}).get('text', '?')}) and was told to stop"
                                 + ("; its pane was closed" if run.get("over_closed") else ""))
@@ -1904,6 +1970,8 @@ def cmd_send(rex, a):
     text = " ".join(a.text)
     rec = rex.status(a.block)
     state = rec.get("state")
+    if (run_of(rex, a.block) or {}).get("codex_exec"):
+        die("not sent: a `codex exec` worker takes no messages; start a new worker with the follow-up as its task", USAGE)
     codex_quiet = not state and run_of(rex, a.block) and agent_of(run_of(rex, a.block)) == "codex" and codex_at_prompt(rex.screen(a.block, 16))
     if state not in ("done", "idle") and not codex_quiet and not resting(rex, a.block, rec):
         die(f"not sent: the worker is {state or 'not reporting'}, not at its prompt (a stray Return would answer its dialog). "
@@ -2351,7 +2419,7 @@ def cmd_session(rex, a):
 # ---- fanout and integrate ----------------------------------------------------------------------------
 
 PLAN_KEYS = {"repo", "base", "copy", "agent", "agent_args", "claude_args", "codex_hooks", "verify", "verify_timeout", "trust", "preamble", "workers",
-             "subagent_model", "advisor", "role", "budget"}
+             "subagent_model", "advisor", "role", "budget", "codex_exec"}
 WORKER_KEYS = ("name", "task", "task_file", "agent", "agent_args", "role", "budget")
 
 def load_plan(path):
@@ -2389,6 +2457,8 @@ def load_plan(path):
     p["agent_args"] = p.pop("claude_args") if "claude_args" in p else p.get("agent_args", [])
     if not strs(p["agent_args"]):
         bad('"agent_args" (or "claude_args") must be a list of strings, one per argument')
+    if not isinstance(p.setdefault("codex_exec", False), bool):
+        bad('"codex_exec" must be true or false')
     if p.setdefault("codex_hooks", None) not in (None, *CODEX_HOOKS):
         bad('"codex_hooks" must be "skip" or "trust" (or left out: a person decides)')
     for k in ("subagent_model", "advisor", "role", "budget"):
@@ -2510,7 +2580,7 @@ def cmd_fanout(rex, a):
                                     verify_timeout=plan["verify_timeout"], trust=plan["trust"], keep=False, preamble_bytes=pre,
                                     agent=w["agent"], codex_hooks=plan["codex_hooks"] if w["agent"] == "codex" else None,
                                     subagent_model=plan["subagent_model"], advisor=plan["advisor"] if w["agent"] == "claude" else None,
-                                    role=w["role"], budget=w["budget"])
+                                    role=w["role"], budget=w["budget"], codex_exec=plan["codex_exec"])
             runs.append(start(rex, ns, w["agent_args"]))
     except BaseException as e:  # die() raises SystemExit; Ctrl-C too: leave nothing behind
         fanout_undo(rex, repo, made, runs, inflight)
@@ -2591,7 +2661,7 @@ def cmd_review(rex, a):
     body = REVIEW_TASK.format(branch=tip.group(2) or "HEAD", base=base, tip=tip.group(1), task=task).encode()
     ns = argparse.Namespace(name=name, dir=w["dir"], task=None, task_bytes=body, verify=None, verify_timeout=600, trust=False,
                             keep=False, preamble=None, agent=a.agent, codex_hooks=None, subagent_model=None, advisor=None,
-                            role=a.role, budget=None, read_only=True, review_of=a.name)
+                            role=a.role, budget=None, read_only=True, review_of=a.name, codex_exec=a.codex_exec)
     run = start(rex, ns, a.agent_args)
     print(f"started {run['name']} ({a.role}) on {a.name}'s branch at {tip.group(1)[:12]}   block: {run['block']}"
           f"\nnext: rex-crew collect {run['name']}")
@@ -2803,6 +2873,8 @@ def main():
                        "agent, model, subagent model, advisor and budget wherever the command line gives none")
         q.add_argument("--budget", metavar="LIMIT", help="time (30m, 2h) or fresh tokens (500k, 2M) the worker may use; then it is told to stop "
                        "and write its report, and closed 5 minutes later. Enforced while collect runs")
+        q.add_argument("--codex-exec", action="store_true", help="codex only: run `codex exec` instead of the interactive CLI: no startup "
+                       "dialogs, no screen, the final message is the report; it takes no messages afterwards")
         q.add_argument("--codex-hooks", choices=sorted(CODEX_HOOKS), metavar="skip|trust", help="answer Codex's 'Hooks need review' dialog in advance: "
                        "skip = continue without trusting (key 3), trust = trust all (key 2); default: hand it back to a person")
         q.add_argument("--subagent-model", metavar="MODEL", help="cheap subagents: every subagent the worker opens runs on MODEL. claude (e.g. haiku): forced, "
@@ -2875,7 +2947,7 @@ def main():
     ss.add_argument("label"); ss.set_defaults(fn=cmd_session)
 
     fo = sub.add_parser("fanout", help="one checkout and one worker per entry of a plan file; all or nothing")
-    fo.add_argument("plan", help='JSON: {"repo", "base", "copy", "agent", "agent_args" (or "claude_args"), "codex_hooks", "verify", "verify_timeout", "trust", "subagent_model", "advisor", "workers": [{"name", "task_file" or "task", "agent", "agent_args"}]}')
+    fo.add_argument("plan", help='JSON: {"repo", "base", "copy", "agent", "agent_args" (or "claude_args"), "codex_hooks", "codex_exec", "verify", "verify_timeout", "trust", "subagent_model", "advisor", "role", "budget", "workers": [{"name", "task_file" or "task", "agent", "agent_args", "role", "budget"}]}')
     fo.add_argument("--preamble", metavar="FILE", help='standing instructions appended to every task (or the plan key "preamble"; this option wins)')
     fo.set_defaults(fn=cmd_fanout)
     ig = sub.add_parser("integrate", help="merge the workers' branches (crew/NAME) into REPO's current branch, one at a time")
@@ -2889,6 +2961,7 @@ def main():
     rv.add_argument("name", help="the finished worker whose branch is reviewed")
     rv.add_argument("--role", default="reviewer", help="the reviewer's role (default reviewer; e.g. security)")
     rv.add_argument("--agent", choices=AGENTS, default=None, help="override the role's agent: a second opinion from the other agent")
+    rv.add_argument("--codex-exec", action="store_true", help="with --agent codex: review through `codex exec` (read-only sandbox)")
     rv.add_argument("--base", help="review the commits after this ref (default: where the worker started)")
     rv.add_argument("--as", dest="as_name", metavar="NAME", help="the reviewer's name (default NAME-rv); give another for a second reviewer")
     rv.set_defaults(fn=cmd_review)

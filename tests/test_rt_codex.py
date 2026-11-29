@@ -63,7 +63,7 @@ class Launch(Codex):
     def test_codex_is_started_with_the_prompt_as_its_first_message(self):
         self.start("w1")
         line = self.prog("w1")
-        self.assertIn("exec codex 'Read .rex-crew/task-w1.md in this directory and carry it out completely.'", line)
+        self.assertIn("exec codex --no-daemon --disable hooks -s workspace-write -a never -- 'Read .rex-crew/task-w1.md in this directory and carry it out completely.'", line)
         self.assertNotIn("claude", line)
 
     def test_claude_stays_the_default(self):
@@ -78,7 +78,7 @@ class Launch(Codex):
         self.script("w1")
         self.cli("start", "w1", d, self.task, "--agent", "codex", "--", "--model", "o3", "--image", "a b.png")
         line = self.prog("w1")
-        self.assertRegex(line, r"exec codex --model o3 --image 'a b.png' -- 'Read .*completely\.'$")
+        self.assertRegex(line, r"exec codex --no-daemon --disable hooks -s workspace-write -a never --model o3 --image 'a b.png' -- 'Read .*completely\.'$")
 
     def test_ledger_runs_and_status_show_the_agent(self):
         self.start("w1", [cx("working")])

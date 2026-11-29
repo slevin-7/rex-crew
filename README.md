@@ -60,7 +60,7 @@ agent: tasks, reports and checks travel through Rex.
 
 - Rex with the `rex` CLI, and a Rex host for remote work (`rex hosts`)
 - Claude Code, and/or the Codex CLI for `--agent codex`, on the machine that runs workers, in a version that reports its status to Rex, and logged in there
-- Python 3.9 or later on the orchestrating machine; `sh`, `base64` and `git` on the host
+- Python 3.9 or later on the orchestrating machine; `sh`, `base64` and `git` on the host, `python3` there for token counts
 
 Tested with Claude Code 2.1.332 and codex-cli 0.172.0 on macOS hosts, and with a Linux host, orchestrating from a Mac.
 Rex is in beta: commands may change.
@@ -168,7 +168,7 @@ The orchestrator's context is the expensive part: everything it reads stays ther
 export REX_CREW_HOST=buildbox
 export REX_CREW_SESSION=$(rex-crew session my-task)     # creates the session on the host if missing
 
-rex-crew run NAME /abs/dir task.md [--role R] [--budget B] [--policy F] [--verify CMD] [--verify-timeout SEC] [--trust] [--keep] [--preamble F] [--brief] [--agent claude|codex] [--codex-hooks skip|trust] [--subagent-model M] [--advisor M] [-- AGENT_ARGS]
+rex-crew run NAME /abs/dir task.md [--role R] [--budget B] [--policy F] [--verify CMD] [--verify-timeout SEC] [--trust] [--keep] [--preamble F] [--brief] [--agent claude|codex] [--codex-exec] [--codex-hooks skip|trust] [--subagent-model M] [--advisor M] [-- AGENT_ARGS]
 
 # several at once: one checkout each, start all, collect
 A=$(rex-crew checkout api /abs/repo --copy .env.example)   # git worktree on branch crew/api
@@ -279,21 +279,32 @@ An env prefix (`FOO=1 python3 -m unittest`) is never answered for you unless the
 
 ## Codex workers
 
-`--agent codex` (on `start` and `run`; in a `fanout` plan the top-level key `"agent"`, and a worker's own `"agent"` overrides it) starts the Codex CLI instead of Claude Code. Everything after `collect` is the same: the report protocol, `--verify`, `--brief`, `--json`, the waiting and stall times and exit codes work unchanged for a Codex worker, and `runs` and `status` show which agent a pane is. Arguments after `--` go to whichever agent is started (`codex ARGS -- PROMPT`). `"agent_args"` is the neutral plan key for them (`"claude_args"` still works; giving both is refused). The plan's arguments belong to the plan's agent: a worker of the other kind gets none unless it has its own `"agent_args"`. An unknown agent, or one that is not installed on the host, is refused before anything is created.
+`--agent codex` (on `start` and `run`; in a `fanout` plan the top-level key `"agent"`, and a worker's own `"agent"` overrides it) starts the Codex CLI instead of Claude Code. The report protocol, `--verify`, `--brief`, `--json`, roles, review, budgets and token counts work the same. Arguments after `--` go to whichever agent is started. `"agent_args"` is the neutral plan key for them (`"claude_args"` still works; giving both is refused). An unknown agent, one that is not installed on the host, or one that is not logged in there is refused before anything is created.
 
-What is different, stated plainly:
+**`--codex-exec`** (plan key `"codex_exec"`) runs `codex exec` instead of the interactive CLI, and is the better way to run Codex workers: no startup dialogs, no screen to read, no prompts. The final message is saved as the report and the exit status ends the turn. In a real run it used a third of the tokens of the interactive CLI for the same question. It takes no messages afterwards: a follow-up is a new worker.
 
-- **Startup dialogs.** Codex shows two dialogs before its first turn and does not report them as status. *Folder access* ("Trust this folder?"): with `--trust`, rex-crew presses Enter (the pre-selected "Trust and continue") only if the screen names this worker's directory exactly; any other directory, or no `--trust`, hands it back. *Hooks need review*: a decision for a person, never answered automatically. It comes back as `needs you (startup)` with the screen and one command line per option; `rex-crew answer BLOCK N` presses that digit and nothing else (it works while the worker has reported no status, and only for a number the screen offers). If you decided in advance, `--codex-hooks skip` (continue without trusting: hooks will not run, key 3) or `--codex-hooks trust` (trust all, key 2), or `"codex_hooks"` in a plan, answers it for you, at most 3 times per worker; the default is to ask.
-- **No automatic approvals.** A prompt whose status record says `app: codex` is never answered for you, whatever the policy says; it comes back with the worker's screen, and `approve` refuses it. Codex's permission dialogs are not known well enough to press keys in them. With its default settings Codex created files and wrote the report without asking, so a build task usually needs no approvals; a task that does need one waits for you (answer in the pane, or `close` it and start again with a narrower task).
-- **Tested** against codex-cli 0.166.0 on a real Rex host for launch, status (`working` then `done`, no record before the first turn) and the two dialogs; the rest is covered by tests against a fake host. `send` to a finished Codex worker, and `codex` options placed before `--`, are not tested on a real host.
+Every Codex worker starts with these, unless your own arguments after `--` say otherwise:
+
+| Flag | Why |
+|---|---|
+| `--no-daemon` | a shared Codex daemon with other feature settings showed a dialog before the first turn, and on one host the sign-in screen |
+| `--disable hooks` | no "Hooks need review" dialog (`--codex-hooks skip\|trust` keeps hooks on and answers it) |
+| `-s workspace-write` | writes only inside the worktree; `-s read-only` for a read-only role with `--codex-exec` |
+| `-a never` (interactive only) | a command the sandbox refuses fails back to Codex instead of waiting for a prompt nobody sees |
+
+The sandbox blocks the network and writes outside the worktree. Pass `-- -s danger-full-access` only when you decided so.
+
+In the interactive mode, some Codex versions report no status to Rex at all; rex-crew then reads Codex's screen (working, a dialog, or done at its prompt). The folder-trust dialog is confirmed by `--trust` only if it names this worker's directory. A Codex permission prompt is never answered for you, whatever the policy says.
 
 Build with one agent, review with the other (the directory is free once the first worker is done):
 
 ```sh
 A=$(rex-crew checkout api /abs/repo)
-rex-crew run build "$A" build.md --agent codex --trust --codex-hooks skip --verify 'npm test' --brief
+rex-crew run build "$A" build.md --agent codex --codex-exec --verify 'npm test' --brief
 rex-crew review build --agent claude      # a fresh read-only reviewer on the same checkout, VERDICT pass or fail
 ```
+
+Tested on real hosts with codex-cli 0.159.3 and 0.172.0, both modes.
 
 ## Limits
 

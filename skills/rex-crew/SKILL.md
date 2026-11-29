@@ -324,23 +324,26 @@ Bug reports: `rex-crew --version`, and `touch ~/.local/state/rex-crew/debug.log`
 
 ## Codex workers
 
-`--agent codex` (`start`, `run`; a plan's `agent`, overridden by a worker's own `agent`) starts the Codex CLI. `collect`, the report protocol, `--verify`, `--brief`, `--json` and the waiting times are the same. Arguments after `--` go to the agent that is started; the plan's `agent_args` go only to workers of the plan's agent. An unknown agent, or one not installed on the host, is refused before anything is created.
+`--agent codex` (`start`, `run`; a plan's `agent`, overridden by a worker's own `agent`) starts the Codex CLI. `collect`, the report protocol, `--verify`, `--brief`, `--json` and the waiting times are the same. Arguments after `--` go to the agent that is started; the plan's `agent_args` go only to workers of the plan's agent. An unknown agent, one not installed on the host, or one not logged in there (`codex login status` with the worker's PATH) is refused before anything is created.
 
-- Startup dialogs (not reported as status, state stays empty): *Folder access* is confirmed with Enter by `--trust` only if the screen names exactly this DIR. *Hooks need review* is never answered unless you decided in advance (`--codex-hooks skip` = key 3, `trust` = key 2, plan key `codex_hooks`; at most 3 presses). Otherwise `collect` returns `needs you (startup)` with the screen and a line per option: `"$here/rex-crew" answer BLOCK N` presses that digit and nothing else, also while no status has been reported.
-- Permission prompts of a Codex worker (`app: codex`) are never approved for you, whatever the policy says: they come back with the screen, `approve` refuses them, and the copy-paste line is only `screen` and `close`. With default settings Codex wrote files and the report without asking.
-- Tested with codex-cli 0.166.0; `send` to a Codex worker and agent options before `--` are not verified on a real host.
+**Prefer `--codex-exec`** (plan key `codex_exec`): the worker runs `codex exec` instead of the interactive CLI. No startup dialogs, no screen to read, no prompts; its final message is saved as the report and its exit status ends the turn (non-zero comes back under ATTENTION). It takes no messages afterwards: a follow-up is a new worker. In a real run it needed a third of the tokens of the interactive CLI for the same question.
+
+Every Codex worker starts with `--no-daemon` (a shared daemon with other feature settings showed a dialog, and on one host the sign-in screen), `--disable hooks` (unless `--codex-hooks` asks for them), and a sandbox instead of approval prompts: `-s workspace-write` (`-s read-only` for a read-only role with `--codex-exec`), and in the interactive mode `-a never`, so a command the sandbox refuses fails back to Codex instead of waiting for a person nobody sees. Your own `-s`, `-a`, `--enable`/`--disable` or `--yolo` after `--` replace these. The worktree sandbox blocks the network and writes outside DIR: give `-- -s danger-full-access` only when the user decided so.
+
+The interactive mode, when you need it (`send` follow-ups):
+- Some Codex versions report no status to Rex at all. rex-crew then reads the screen: `esc to interrupt` is working, a numbered dialog is `needs you`, its idle input line twice in a row is done.
+- Startup dialogs: *Folder access* is confirmed with Enter by `--trust` only if the screen names exactly this DIR. *Hooks need review* (only with `--codex-hooks`) is answered as decided (`skip` = key 3, `trust` = key 2). Anything else returns `needs you (startup)` with a line per option: `"$here/rex-crew" answer BLOCK N` presses that digit and nothing else.
+- Permission prompts of a Codex worker are never approved for you, whatever the policy says; with `-a never` there should be none.
 
 Build with one, review with the other:
 
 ```sh
 A=$("$here/rex-crew" checkout api /abs/repo)
-"$here/rex-crew" run build  "$A" build.md  --agent codex  --trust --codex-hooks skip --verify 'npm test' --brief
-"$here/rex-crew" run review "$A" review.md --agent claude --policy policy.json --brief   # review.md: read the last commit, change nothing, report findings
+"$here/rex-crew" run build "$A" build.md --agent codex --codex-exec --verify 'npm test' --brief
+"$here/rex-crew" review build --agent claude      # a fresh read-only reviewer on the same checkout
 ```
 
-A Codex permission dialog (`Would you like to run the following command?`) comes back as `needs you (permission)` with the screen. The tool never decides it;
-after reading the screen you may pick one of its options with `answer BLOCK N` (it presses that digit and nothing else). With Codex's default sandbox this
-happens for every `git add`, `git commit` and command outside DIR, so give Codex its own approval flags after `--` when the user has decided that.
+Tested on real hosts with codex-cli 0.159.3 and 0.172.0, both modes.
 
 ## What tends to go wrong
 
