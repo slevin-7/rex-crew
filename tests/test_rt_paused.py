@@ -20,7 +20,7 @@ class TestPaused(Base):
     def test_paused_reads_the_footer_and_the_limit_line(self):
         p = self.mod.paused
         self.assertEqual(p(JOB), ("job", "1 shell"))
-        self.assertEqual(p(LIMIT), ("limit", "resets 3pm"))
+        self.assertEqual(p(LIMIT), ("limit", "resets 3pm (Europe/Berlin)"))
         self.assertEqual(p("Codex: You've hit your usage limit. Try again at 3:05 PM.\n› \n"), ("limit", "resets 3:05 PM"))
         self.assertIsNone(p("I ran 1 shell command.\n❯ \n"))  # words above the input box are not the footer
         self.assertIsNone(p("Done.\n❯ \n  ? for shortcuts\n"))
@@ -39,7 +39,7 @@ class TestPaused(Base):
         self.cli("start", "w1", self.workdir(), self.task)
         code, out, err = self.cli("collect")
         self.assertEqual(code, 1, out + err)
-        self.assertIn("usage limit (resets 3pm)", out)
+        self.assertIn("usage limit (resets 3pm (Europe/Berlin))", out)
         self.assertIn("rex-crew send w1 continue", out)
 
     def test_watch_is_quiet_on_a_job_and_names_the_limit(self):
@@ -51,7 +51,7 @@ class TestPaused(Base):
         runs, memo = self.mod.mine(rex), {}
         lines = [l for _ in range(3) for _, l in self.mod.watch_events(rex, runs, memo, self.mod.time.time())]
         self.assertFalse(any("w1" in l for l in lines), lines)
-        self.assertTrue(any("w2" in l and "usage limit (resets 3pm)" in l for l in lines), lines)
+        self.assertTrue(any("w2" in l and "usage limit (resets 3pm (Europe/Berlin))" in l for l in lines), lines)
 
     def test_working_at_an_empty_prompt_with_its_own_jobs_counts_as_resting(self):
         # Seen live 28.11.2026: Claude Code reports working ('2 monitors still running') while it sits at an empty prompt.

@@ -8,13 +8,14 @@ back a short, checkable result instead of a screen to read.
 
 ```sh
 rex-crew -S buildbox -s "$SESSION" run fix-retry /Users/me/code/app task.md \
-  --policy policy.json --verify 'npm test' -- --permission-mode acceptEdits
+  --role builder --policy policy.json --verify 'npm test'
 ```
 
 ```text
 == fix-retry   state: done   184s
 auto-approved (3): Bash: git status | Bash: npm test | Bash: git commit -m ...
 git: 4be2c1a retry: back off on 429 · branch main · dirty 0
+tokens: 41k fresh · claude-sonnet-5-5 39k in + 610k cached, 2k out · subagents claude-haiku-5-5 6k in + 40k cached, 1k out
 verify: exit 0
 report:
 | STATUS: done
@@ -23,22 +24,37 @@ report:
 ...
 ```
 
-## Why
+## What it does
 
-Rex already has the parts: panes on other machines, `rex send`, `rex capture`, and agents that report
-`working`, `blocked` and `done` on their own ([program status](https://www.superlogical.com/rex/docs/build/program-status)).
-What an orchestrating agent still pays for is everything around them: polling, reading screens, pressing keys
-into dialogs, and guessing whether "done" is true. `rex-crew` folds that into one call.
+**Delegate and get a report back.** One call puts a task file on the host, starts the worker, waits on the
+worker's own Rex status, and returns its report (`STATUS`, `CHANGED`, `VERIFIED`, `COMMIT`, `OPEN`, `NEXT`), the
+last commit, whether the tree is dirty, and the exit status of your `--verify` command. "Done" is never taken on
+trust: a missing report, a failed verify or uncommitted files make the result `unclean`.
 
-- **No bypassed permissions.** Workers run in `acceptEdits` or stricter. A prompt is answered only when a
-  policy file you wrote covers it; it is re-read right before the key press and gets a one-time Yes.
-  Everything else comes back to the orchestrator as text, with the block to answer. A prompt without its command text (Rex reports very long commands as just `permission prompt`) is never answered for you; the screen tail comes with it.
-- **Reports, not screens.** Each task gets a report protocol appended. The worker writes `STATUS`, `CHANGED`,
-  `VERIFIED`, `COMMIT`, `OPEN`, `NEXT` to a file, and `rex-crew` reads that file from the host.
-- **Facts beside the report.** After the turn, `rex-crew` runs your `--verify` command on the host and reads
-  the last commit and whether the tree is dirty. Without `--verify` it prints `verify: not run`: nothing checked the work.
-- **Other machines.** `-S HOST` is any label from `rex hosts`. Nothing is installed on the host: tasks, reports
-  and checks travel through Rex.
+**Roles.** `--role reviewer` gives a worker standing instructions plus its agent, model and budget, so the task file
+only says what is specific to this task. Five roles ship (`builder`, `explorer`, `reviewer`, `security`, `tester`),
+and your own go in `~/.config/rex-crew/roles/`. See [Roles](#roles).
+
+**A review gate before merging.** `rex-crew review NAME` starts a fresh, read-only reviewer on a finished worker's
+branch, in a new pane every time. `integrate --require-review` merges only branches whose current tip passed.
+
+**Token control.** Every report says what the worker used, per model: main turns, subagents and advisor calls.
+`--subagent-model haiku` lets workers open subagents that cost little. `--advisor opus` lets a cheaper worker
+model ask a stronger one. `--budget 30m` or `--budget 500k` tells a worker to wrap up, and closes it if it does not.
+
+**No bypassed permissions.** Workers run in `acceptEdits` or stricter. A prompt is answered only when a policy file
+you wrote covers it. It is re-read right before the key press and gets a one-time Yes. Everything else comes
+back to the orchestrator as text, with the command that answers it.
+
+**Many workers at once.** `fanout` gives each task of a plan its own git worktree and worker, all or nothing.
+`integrate` merges the branches back one at a time, with a verify after each merge.
+
+**Told, not polled.** `rex-crew watch`, run in the background from the orchestrator's Claude Code shell, writes
+one message into that conversation when a worker finishes, waits or fails. With `--continue-after-limit`, a worker
+that stopped at the usage limit is told to continue once the limit has reset.
+
+**Other machines.** `-S HOST` is any label from `rex hosts`. Nothing has to be installed on the host besides the
+agent: tasks, reports and checks travel through Rex.
 
 ## Requirements
 
@@ -46,16 +62,20 @@ into dialogs, and guessing whether "done" is true. `rex-crew` folds that into on
 - Claude Code, and/or the Codex CLI for `--agent codex`, on the machine that runs workers, in a version that reports its status to Rex, and logged in there
 - Python 3.9 or later on the orchestrating machine; `sh`, `base64` and `git` on the host
 
-Tested with Rex 0.1.0-preview.21 and Claude Code 2.1.330 on macOS, orchestrating from one Mac to another. Codex workers: codex-cli 0.166.0 (see "Codex workers").
+Tested with Claude Code 2.1.332 and codex-cli 0.172.0 on macOS hosts, and with a Linux host, orchestrating from a Mac.
 Rex is in beta: commands may change.
+
+### Guards
 
 - **Guards on every key.** `send` types only into a worker pane it started itself (`--force` for one the user names), only while
   the agent is still the program in front (not a shell left behind with a stale `idle`), never a message the agent would
-  take as something else (`!…`, a leading digit, `/permissions`), never into a dialog, and presses Return only once the
-  input box shows the text. A file `stop` next to the ledger stops all typing, approving and starting.
-- **Told, not polled.** `rex-crew watch`, started in the background from the orchestrator's Claude Code shell, writes one
-  message into that conversation through its messaging socket whenever a worker finishes, waits or fails. The socket's
-  line format is not documented by Claude Code (taken from 2.1.331): check it after an update.
+  take as something else (`!…`, a leading digit, `/permissions`), never into a dialog, never on top of text someone is
+  typing in the pane, and presses Return only once the input box shows the text. A file `stop` next to the ledger stops
+  all typing, approving and starting.
+- **Resting workers.** Claude Code reports `working` while background shells or monitors of its own run, even after its
+  turn ended at an empty prompt. rex-crew tells the two apart: such a worker can be sent a message, and `collect` says it
+  waits on its own job.
+- **Watch's socket.** The messaging socket's line format is not documented by Claude Code (taken from 2.1.331): check it after an update.
 
 ## Install
 
@@ -78,13 +98,77 @@ Rex's resume rule, and says which live workers come back after a Rex server rest
 For a bug report, include `rex-crew --version` and the lines of `~/.local/state/rex-crew/debug.log`: it logs every rex
 call while the file exists (`touch` it to start, remove it to stop).
 
-## Use
+## A typical run
 
 ```sh
 export REX_CREW_HOST=buildbox
 export REX_CREW_SESSION=$(rex-crew session my-task)     # creates the session on the host if missing
 
-rex-crew run NAME /abs/dir task.md [--policy F] [--verify CMD] [--verify-timeout SEC] [--trust] [--keep] [--preamble F] [--brief] [--agent claude|codex] [--codex-hooks skip|trust] [--subagent-model M] [--advisor M] [-- AGENT_ARGS]
+rex-crew run where /abs/repo question.md --role explorer --brief    # haiku, read-only: a cheap answer with path:line evidence
+rex-crew fanout plan.json                                         # one worktree and one builder per task
+rex-crew collect --policy policy.json --brief                     # each report as it ends; exit 2 when one needs you
+rex-crew review api                                               # a fresh reviewer on crew/api, VERDICT pass or fail
+rex-crew collect api-rv
+rex-crew integrate /abs/repo api docs --require-review --verify 'npm test'
+```
+
+## Roles
+
+```sh
+rex-crew roles               # name, agent, model, budget, what it is for
+rex-crew roles reviewer      # the whole role file
+```
+
+| Role | Agent and model | For |
+|---|---|---|
+| `builder` | claude, sonnet, haiku subagents | building one change end to end, with a test, committed |
+| `explorer` | claude, haiku, read-only, 15m | answering a question about a codebase, each fact with `path:line` |
+| `reviewer` | claude, sonnet, read-only, 30m | a fresh review of a branch, ending in `VERDICT: pass` or `fail` |
+| `security` | claude, sonnet, read-only, 30m | a security review with the same verdict line |
+| `tester` | claude, sonnet, haiku subagents | tests that fail without the change, and a green suite |
+
+A role file is a few settings between `---` lines, then the instructions:
+
+```markdown
+---
+description: reviews migrations only
+agent: claude            # or codex
+model: opus
+subagent_model: haiku
+advisor: opus
+budget: 20m              # or a token count: 500k, 2M
+read_only: true          # a commit or uncommitted file afterwards is flagged
+---
+You review database migrations ...
+```
+
+The instructions go before the task, and the command line always beats the role (`--role reviewer --agent codex`
+is a Codex reviewer; the role's models are for its own agent, so that one runs on Codex's default model). Put yours in `~/.config/rex-crew/roles/NAME.md`; one with a shipped role's name replaces it.
+In a `fanout` plan, `"role"` and `"budget"` work at the top level and per worker.
+
+`read_only` is checked, not enforced: the worker could still write, but the result says so. `review` always uses a
+read-only role and records the reviewed commit, so a review of an older tip does not let a newer one through.
+
+## Spending fewer tokens
+
+The orchestrator's context is the expensive part: everything it reads stays there. What helps, in the order it pays off:
+
+1. **Let roles carry the boilerplate.** A task file then needs three lines: what, where, how to check.
+2. **Ask an explorer instead of reading code yourself.** A haiku worker that answers in 20 lines with `path:line`
+   evidence is far cheaper than the orchestrator opening ten files.
+3. **Read `--brief`.** Only CHANGED and OPEN of each report, capped, and a one-line tally. Read the full report when one is unclean.
+4. **Measure.** The `tokens:` line shows where the spend is: a worker on opus that only moved files, subagents that
+   should have been haiku, a reviewer that read the whole repository.
+5. **Cap runaway workers.** `--budget` stops a worker that loops before it costs an hour.
+6. **Review with the other agent.** `review NAME --agent codex --as NAME-cx` for a second opinion with no shared blind spots.
+
+## All commands
+
+```sh
+export REX_CREW_HOST=buildbox
+export REX_CREW_SESSION=$(rex-crew session my-task)     # creates the session on the host if missing
+
+rex-crew run NAME /abs/dir task.md [--role R] [--budget B] [--policy F] [--verify CMD] [--verify-timeout SEC] [--trust] [--keep] [--preamble F] [--brief] [--agent claude|codex] [--codex-hooks skip|trust] [--subagent-model M] [--advisor M] [-- AGENT_ARGS]
 
 # several at once: one checkout each, start all, collect
 A=$(rex-crew checkout api /abs/repo --copy .env.example)   # git worktree on branch crew/api
@@ -94,13 +178,15 @@ rex-crew collect --brief                # per worker: header, ATTENTION, git, ve
 
 # or from one plan file: all checkouts and workers, or nothing; then merge the branches back
 rex-crew fanout plan.json [--preamble F]
-rex-crew integrate /abs/repo api docs --verify 'npm test' [--verify-timeout SEC]
+rex-crew integrate /abs/repo api docs --verify 'npm test' [--verify-timeout SEC] [--require-review]
+rex-crew review api [--role security] [--agent codex] [--base REF] [--as NAME]   # a fresh read-only reviewer on a finished worker's branch
+rex-crew roles [ROLE]
 
 rex-crew approve BLOCK --match RE    # one-time Yes to the open prompt
 rex-crew deny BLOCK
 rex-crew answer BLOCK 2              # answer a worker's own question: option number or free text
 rex-crew answer BLOCK --text 2024    # free text that is only digits (plain digits press that option number)
-rex-crew send BLOCK "text"           # refused unless the worker is at its prompt
+rex-crew send BLOCK "text"           # refused unless the worker is at its prompt (or resting) and nobody is typing there
 rex-crew sh 'git -C /abs/repo log --oneline -3'   # any shell command on the host
 rex-crew runs                        # ledger of started workers, kept on disk across conversations; works without a session:
                                      # then it lists every session, with columns state name started host dir block session age
@@ -108,7 +194,7 @@ rex-crew runs                        # ledger of started workers, kept on disk a
 # runs.json.corrupt-<time>, never overwritten (the newest 5 are kept, older ones are removed); a rex call that gets no answer
 # within REX_CREW_TIMEOUT seconds (default 120) stops with an error naming the host, and a `start` that failed half way closes its pane; a state path that cannot be written stops `start` before any pane opens.
 rex-crew status [BLOCK] [--full]    # every reporting pane: state and open question; BLOCK or --full print the whole prompt; blocked: how long it waits
-rex-crew watch                      # in the background from Claude Code: a message into its conversation whenever a worker finishes or waits
+rex-crew watch [--continue-after-limit]   # in the background from Claude Code: a message into its conversation whenever a worker finishes or waits
 rex-crew collect --waiting-after 120 --stalled-after 600   # LONG WAIT line for a prompt open that long; names a worker whose screen did not change (also on run)
 rex-crew strays [--adopt | --close]  # panes no ledger entry knows (a start killed half way): list; adopt or close those a recent start claimed
 ```
@@ -131,6 +217,15 @@ The advisor must be at least as capable as the worker's model; Claude Code refus
 For claude, `--subagent-model` goes in as `--settings` (it beats an `env` block in the host's `~/.claude/settings.json`); your own inline `--settings` JSON is merged with it, a `--settings` file is refused (exit 6).
 Codex: `--subagent-model` sets Codex's default subagent model at low reasoning effort (`agents.default_subagent_model`); a spawn that names
 its own model still wins, and Codex has no depth limit and no advisor (`--advisor` exits 6).
+
+`--budget LIMIT` (on `start` and `run`, a role setting, a plan key) is a time (`30m`, `2h`) or a count of fresh tokens
+(`500k`, `2M`: input, cache writes and output; cache reads are cheap and not counted). Once it is used up, a Claude Code
+worker is told once to stop and write its report, and after 5 more minutes its pane is closed; a Codex worker is closed at
+once. The result then says so. A budget is only enforced while `collect` runs.
+
+The `tokens:` line comes from the worker's own transcript on the host (Claude Code's session files for the directory,
+its subagents' files and the advisor calls inside them; Codex's rollout files), counted from the worker's start. It
+needs `python3` on the host and says `unknown` without one.
 
 `--preamble FILE` (on `start`, `run`, `fanout`; in a plan: `"preamble": "file.md"`, relative to the plan, the option wins) appends your standing
 instructions to every task, just before the report protocol. The file must exist and not be empty, or nothing is started (exit 6). The protocol itself
@@ -197,7 +292,7 @@ Build with one agent, review with the other (the directory is free once the firs
 ```sh
 A=$(rex-crew checkout api /abs/repo)
 rex-crew run build "$A" build.md --agent codex --trust --codex-hooks skip --verify 'npm test' --brief
-rex-crew run review "$A" review.md --agent claude --policy policy.json --brief   # review.md: read the last commit, change nothing, report findings
+rex-crew review build --agent claude      # a fresh read-only reviewer on the same checkout, VERDICT pass or fail
 ```
 
 ## Limits
