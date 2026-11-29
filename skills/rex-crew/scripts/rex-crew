@@ -973,6 +973,16 @@ def options_on(scr):
     return sorted(seen.items())
 
 
+CODEX_BUSY = re.compile(r"\b(Working|Thinking)\b.*esc to interrupt|esc to interrupt")
+
+
+def codex_at_prompt(scr):
+    """Codex's own input line with its footer, nothing running and no dialog: it waits for a message."""
+    tail = "\n".join(scr.splitlines()[-6:])
+    return ("? for shortcuts" in tail or "Ask Codex" in tail) and not CODEX_BUSY.search(scr) and not dialog_open(scr) \
+        and not re.search(r"trust this folder|hooks need review|run without daemon|sign in", scr, re.I)
+
+
 def startup_stop(rex, run):
     """A startup dialog nobody here may answer: the screen goes back to the orchestrator, with the options it offers."""
     scr = rex.screen(run["block"], 14)
@@ -1184,6 +1194,21 @@ def tick(rex, run, policy):
             if old is None:
                 run.pop("press")
         return {"state": "blocked", "kind": kind, "prompt": text, "question": text}
+    elif state == "none" and agent_of(run) == "codex" and (run.get("by_screen") or age > 15):
+        # Some Codex versions report no status at all: read its screen instead (its footer says what it does).
+        scr = rex.screen(run["block"], 16)
+        if CODEX_BUSY.search(scr):
+            run["seen"] = run["by_screen"] = True
+            run["quiet"] = 0
+        elif run.get("by_screen") and dialog_open(scr):
+            return {"state": "blocked", "kind": "permission", "foreign": True, "question": f"the worker's screen:\n{scr}"}
+        elif run.get("by_screen") and codex_at_prompt(scr):
+            run["quiet"] = run.get("quiet", 0) + 1  # its own counter: "idle" is reset on every look that is not idle
+            if run["quiet"] >= 2:
+                run.pop("quiet")
+                return {"state": "done"}
+        elif not run.get("seen"):
+            return startup(rex, run)
     elif state == "none" and age > 15 and not run.get("seen"):
         # Dialogs shown before the agent starts (folder trust) are not reported as `blocked`.
         return startup(rex, run)
@@ -1868,6 +1893,10 @@ def cmd_sh(rex, a):
     sys.exit(EXIT["unclean"] if rc else 0)
 
 
+def run_of(rex, block):
+    return next((r for r in mine(rex, None) if r["block"] == block), None)
+
+
 def cmd_send(rex, a):
     guard(a.block)
     owned(rex, a.block, a.force, "send")
@@ -1875,7 +1904,8 @@ def cmd_send(rex, a):
     text = " ".join(a.text)
     rec = rex.status(a.block)
     state = rec.get("state")
-    if state not in ("done", "idle") and not resting(rex, a.block, rec):
+    codex_quiet = not state and run_of(rex, a.block) and agent_of(run_of(rex, a.block)) == "codex" and codex_at_prompt(rex.screen(a.block, 16))
+    if state not in ("done", "idle") and not codex_quiet and not resting(rex, a.block, rec):
         die(f"not sent: the worker is {state or 'not reporting'}, not at its prompt (a stray Return would answer its dialog). "
             f"Wait with `rex-crew collect`; if it is blocked, use approve, deny or answer; see `rex-crew status`. "
             f"Quiet for minutes? Read `rex-crew screen BLOCK`: a worker waiting on a person is `close`d and started again with a narrower task", USAGE)

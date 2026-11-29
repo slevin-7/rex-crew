@@ -223,6 +223,30 @@ class Crew2(Base):
         self.assertEqual(self.mod.continue_after_limit(rex, runs, memo, time.time()), [])
         self.assertTrue([s for s in self.sent() if s["value"] == "continue"])
 
+    def test_codex_without_status_is_read_from_its_screen(self):
+        busy = "• Working (12s • esc to interrupt)\n› Ask Codex to do anything\n  ? for shortcuts\n"
+        idle = "• Done.\n  Worked for 2m 48s\n› Ask Codex to do anything\n  gpt · /tmp/x\n  ? for shortcuts\n"
+        ask = "  $ rm x\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again\n  3. No (esc)\n  Press enter to confirm or esc to cancel\n"
+        self.assertFalse(self.mod.codex_at_prompt(busy))
+        self.assertTrue(self.mod.codex_at_prompt(idle))
+        self.assertFalse(self.mod.codex_at_prompt(ask))
+        self.assertFalse(self.mod.codex_at_prompt("  Trust this folder?\n› 1. Trust and continue\n  ? for shortcuts\n"))
+
+        class R:
+            def __init__(s): s.scr = busy
+            def status(s, b): return {}
+            def screen(s, b, n): return s.scr
+        r = R()
+        run = {"block": "b1", "agent": "codex", "t0": time.time() - 60, "name": "cx"}
+        pol = ([], [])
+        self.assertIsNone(self.mod.tick(r, run, pol))
+        self.assertTrue(run["by_screen"])
+        r.scr = ask
+        self.assertEqual(self.mod.tick(r, run, pol)["state"], "blocked")
+        r.scr = idle
+        self.assertIsNone(self.mod.tick(r, run, pol))  # idle on one look can be a gap between two steps
+        self.assertEqual(self.mod.tick(r, run, pol), {"state": "done"})
+
 
 if __name__ == "__main__":
     unittest.main()
