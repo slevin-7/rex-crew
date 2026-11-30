@@ -114,6 +114,14 @@ def dispatch(argv):
         save(st)
         print(json.dumps({"block_ids": [bid]}))
         sys.exit(rc)
+    if cmd == "do" and "-e" in argv:  # only rex-crew's float script: a minimized floating pane, recorded like `run`
+        args = json.loads(argv[argv.index("--args") + 1])
+        bid = f"b{st['next']}"; st["next"] += 1
+        st["blocks"][bid] = {"label": args["label"], "output": st.get("screens", {}).get(args["label"], ""), "closed": False, "session": args["session"],
+                             "script": list(st["scripts"].get(args["label"], [])), "prog": args["command"], "float": True}
+        save(st)
+        print(json.dumps({"block_ids": [bid], "layer_id": "layer-" + bid, "session_id": args["session"], "window_id": "w1"}))
+        sys.exit(0)
     if cmd == "block":
         sub = argv[1]
         if sub == "call":

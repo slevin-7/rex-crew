@@ -32,22 +32,30 @@ last commit, whether the tree is dirty, and the exit status of your `--verify` c
 trust: a missing report, a failed verify or uncommitted files make the result `unclean`.
 
 **Roles.** `--role reviewer` gives a worker standing instructions plus its agent, model and budget, so the task file
-only says what is specific to this task. Five roles ship (`builder`, `explorer`, `reviewer`, `security`, `tester`),
-and your own go in `~/.config/rex-crew/roles/`. See [Roles](#roles).
+only says what is specific to this task. Twelve roles ship (`builder`, `explorer`, `reviewer`, `security`, `tester`,
+six focused reviewers and a `fixer`), and your own go in `~/.config/rex-crew/roles/`. See [Roles](#roles).
 
 **A review gate before merging.** `rex-crew review NAME` starts a fresh, read-only reviewer on a finished worker's
-branch, in a new pane every time. `integrate --require-review` merges only branches whose current tip passed.
+branch, in a new pane every time. `--role quality,testing,critical` starts one focused reviewer per role side by side,
+and `rex-crew fix NAME` starts a fixer on the findings of the reviews that failed. `integrate --require-review` merges
+only branches whose current tip passed every role that reviewed it.
 
 **Token control.** Every report says what the worker used, per model: main turns, subagents and advisor calls.
 `--subagent-model haiku` lets workers open subagents that cost little. `--advisor opus` lets a cheaper worker
 model ask a stronger one. `--budget 30m` or `--budget 500k` tells a worker to wrap up, and closes it if it does not.
+The report also says how full the worker's context is, and warns from 85 % on.
 
 **No bypassed permissions.** Workers run in `acceptEdits` or stricter. A prompt is answered only when a policy file
 you wrote covers it. It is re-read right before the key press and gets a one-time Yes. Everything else comes
 back to the orchestrator as text, with the command that answers it.
 
 **Many workers at once.** `fanout` gives each task of a plan its own git worktree and worker, all or nothing.
-`integrate` merges the branches back one at a time, with a verify after each merge.
+`integrate` merges the branches back one at a time, with a verify after each merge. A plan whose workers name
+`"after"` or `"files"` runs in waves: each call starts only the workers whose predecessors are merged.
+
+**Out of the way.** `--float` opens workers as minimized floating panes in your tab instead of new tabs. With
+[rex-sidecar](https://github.com/evgeny-golubev/rex-extensions) and rex-hub loaded, local floating workers show in
+the sidecar's HUB box.
 
 **Told, not polled.** `rex-crew watch`, run in the background from the orchestrator's Claude Code shell, writes
 one message into that conversation when a worker finishes, waits or fails. With `--continue-after-limit`, a worker
@@ -126,6 +134,16 @@ rex-crew roles reviewer      # the whole role file
 | `reviewer` | claude, sonnet, read-only, 30m | a fresh review of a branch, ending in `VERDICT: pass` or `fail` |
 | `security` | claude, sonnet, read-only, 30m | a security review with the same verdict line |
 | `tester` | claude, sonnet, haiku subagents | tests that fail without the change, and a green suite |
+| `quality` | claude, sonnet, read-only, 30m | review for bugs and security holes only |
+| `testing` | claude, sonnet, read-only, 30m | review of the tests only: coverage and fake tests |
+| `simplification` | claude, sonnet, read-only, 30m | review for needless complexity, with the simpler version |
+| `documentation` | claude, sonnet, read-only, 30m | review of the docs the change needs |
+| `smells` | claude, sonnet, read-only, 30m | review for consistency with the project and code smells |
+| `critical` | claude, sonnet, read-only, 30m | review for breaking problems only, no style |
+| `fixer` | claude, sonnet | checks review findings against the code, fixes the real ones, commits |
+
+The focused reviewers end in the same `VERDICT` line as `reviewer`; their checklists follow the focus lists of
+[rex-flow](https://github.com/evgeny-golubev/rex-extensions/tree/main/plugins/rex-flow).
 
 A role file is a few settings between `---` lines, then the instructions:
 
@@ -180,6 +198,9 @@ rex-crew collect --brief                # per worker: header, ATTENTION, git, ve
 rex-crew fanout plan.json [--preamble F]
 rex-crew integrate /abs/repo api docs --verify 'npm test' [--verify-timeout SEC] [--require-review]
 rex-crew review api [--role security] [--agent codex] [--base REF] [--as NAME]   # a fresh read-only reviewer on a finished worker's branch
+rex-crew review api --role quality,testing,critical   # one focused reviewer per role, side by side (named api-quality, ...)
+rex-crew fix api [--verify CMD] [--agent A]           # a fixer on the failed reviews of api's current tip; then review again
+rex-crew --float run NAME /abs/dir task.md            # the worker opens as a minimized floating pane in your tab (or REX_CREW_FLOAT=1)
 rex-crew roles [ROLE]
 
 rex-crew approve BLOCK --match RE    # one-time Yes to the open prompt
@@ -209,6 +230,13 @@ rex-crew strays [--adopt | --close]  # panes no ledger entry knows (a start kill
                { "name": "docs", "task": "Document the /v2 endpoints in docs/api.md. Do not touch src/." } ] }
 ```
 
+**Waves.** A worker may name `"after": ["api"]` (workers listed before it) and `"files": ["src/api", "docs/api.md"]` (the
+paths it changes). A worker that shares a file or folder with an earlier one comes after it as well. Then `fanout`
+starts only the workers whose predecessors are merged into `base` (by `integrate`, which makes a merge commit) and
+prints `waiting: NAME (after ...)` for the rest. Run `collect`, `integrate`, and `fanout` with the same plan again: it
+skips what is started or merged and starts the next wave from the merged `base`, and says `plan done` at the end. A
+plan without either key starts every worker at once, as before.
+
 **Cheap subagents, and an advisor** (on `start`, `run`, and as plan keys `"subagent_model"`, `"advisor"` in `fanout`):
 `--subagent-model haiku` lets the worker open subagents, but every one runs on that model (forced: the worker cannot pick a bigger one)
 and none opens subagents of its own. `--advisor opus` lets the worker ask a stronger model for advice mid-task (Claude Code's advisor),
@@ -225,7 +253,16 @@ once. The result then says so. A budget is only enforced while `collect` runs.
 
 The `tokens:` line comes from the worker's own transcript on the host (Claude Code's session files for the directory,
 its subagents' files and the advisor calls inside them; Codex's rollout files), counted from the worker's start. It
-needs `python3` on the host and says `unknown` without one.
+needs `python3` on the host and says `unknown` without one. It ends with `context 142k of 200k (71%)`: what the
+latest turn sent, and the window if Codex names it or Claude Code's status line saves its input to
+`~/.claude/state/statusline/SESSION.json` (the setup rex-sidecar uses); else only `context 142k`. From 85 % on, the
+result says to give further work to a fresh worker.
+
+`--float` (before the command, or `REX_CREW_FLOAT=1`) opens every worker that call starts as a minimized floating
+pane in the session's active tab, through `rex do` and Rex's `session.new_layer`; open it from Rex's layer controls to
+watch. Everything else works as with a tab. On this machine, when `~/.config/rex/extensions/rex-hub` exists and the
+call runs inside a Rex pane, each floating worker also gets a run file in `~/.config/rex/state/hub/`, so rex-sidecar
+shows it in that pane's HUB box with its state; rex-hub deletes such files 7 days after the worker ended.
 
 `--preamble FILE` (on `start`, `run`, `fanout`; in a plan: `"preamble": "file.md"`, relative to the plan, the option wins) appends your standing
 instructions to every task, just before the report protocol. The file must exist and not be empty, or nothing is started (exit 6). The protocol itself
@@ -326,6 +363,9 @@ Tested on real hosts with codex-cli 0.159.3 and 0.172.0, both modes.
   re-read-before-approve rule is used here.
 - [rex-agent](https://github.com/luongnv89/skills): a worker fleet tiled beside the orchestrator.
 - [Axel](https://axel.md): named agents and threads on Rex, built for a person in the loop.
+- [rex-extensions](https://github.com/evgeny-golubev/rex-extensions): a sidecar, crab pond and resume for Rex, plus
+  rex-hub and rex-flow. Floating workers, focused reviews with a fixer, waves by files and dependencies, and the
+  context fill came from there.
 
 Not affiliated with Superlogical.
 
