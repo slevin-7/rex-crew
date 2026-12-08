@@ -147,7 +147,7 @@ def oneline(text, n):
 
 SELF = os.environ.get("REX_BLOCK", "")
 LEDGER = os.path.expanduser(os.environ.get("REX_CREW_STATE", "~/.local/state/rex-crew/runs.json"))
-VERSION = "0.4.0-beta"
+VERSION = "0.4.1-beta"
 # While this file exists, every rex call is appended to it (`touch` turns it on, `rm` off): for bug reports.
 DEBUG_LOG = os.path.join(os.path.dirname(LEDGER), "debug.log")
 STOP = os.path.join(os.path.dirname(LEDGER), "stop")  # the emergency stop: while it exists nothing is typed, approved or started
@@ -1029,6 +1029,17 @@ def options_on(scr):
     return sorted(seen.items())
 
 
+def pick(rex, block, digit):
+    """Press an option's digit. Codex only moves its selection there (seen 24.11. and 08.12.2026): if the same options are
+    still on screen with the marker on that digit, Enter confirms it. An agent that took the digit at once has closed the dialog."""
+    before = options_on(rex.screen(block, 30))
+    rex.type(block, digit)
+    time.sleep(1)
+    after = rex.screen(block, 30)
+    if options_on(after) == before and re.search(rf"(?m)^\W*[›❯>]\s*{digit}\.\s", after):
+        rex.key(block, "enter")
+
+
 CODEX_BUSY = re.compile(r"\b(Working|Thinking)\b.*esc to interrupt|esc to interrupt")
 
 
@@ -1064,7 +1075,7 @@ def codex_startup(rex, run):
         digit = CODEX_HOOKS.get(run.get("codex_hooks"))
         if not digit:
             return startup_stop(rex, run)
-        rex.type(run["block"], digit)
+        pick(rex, run["block"], digit)
         run.setdefault("approved", []).append(f"codex hooks dialog: {run['codex_hooks']} (key {digit})")
     else:
         rex.key(run["block"], "enter")
@@ -1400,6 +1411,7 @@ def start(rex, a, agent_args):
                  "agent": agent, "codex_hooks": hooks, "started": time.strftime("%Y-%m-%d %H:%M"),
                  "codex_exec": agent == "codex" and bool(getattr(a, "codex_exec", False)),
                  "role": getattr(a, "role", None), "read_only": bool(getattr(a, "read_only", False)), "budget": budget,
+                 "no_commit": bool(getattr(a, "no_commit", False)),
                  "review_of": getattr(a, "review_of", None),
                  "task_head": getattr(a, "task_text", "")}  # what a reviewer is told the worker was asked
         ledger_update(claim, locked=True)
@@ -1415,6 +1427,8 @@ def launch(rex, a, agent_args, task, claim):
     agent = claim["agent"]
     exec_mode = agent == "codex" and bool(getattr(a, "codex_exec", False))
     task += (REPORT_PROTOCOL_EXEC if exec_mode else REPORT_PROTOCOL).format(report=f".rex-crew/report-{a.name}.md").encode()
+    if claim.get("no_commit"):
+        task += b"Do not commit: leave your changes uncommitted, the orchestrator commits them (COMMIT: none).\n"
     b64, d = base64.b64encode(task).decode(), shlex.quote(a.dir)
     # .rex-crew/ holds task and report; keep it out of git without touching the repo's files.
     # Rex limits one request to 64 KiB, so a long task travels in pieces.
@@ -1558,7 +1572,7 @@ def finish(rex, run):
         None if all(w == "done" for w in said) else f"the worker reports STATUS {next(w for w in said if w != 'done')}",
         None if res["verify_rc"] in ("0", "none") else (f"verify did not finish within {vt}s and was killed" if res["verify_rc"] == "timeout"
                                                         else f"verify failed (exit {res['verify_rc']})"),
-        None if not re.search(r"dirty [1-9]", res["git"]) else "uncommitted changes in the directory") if x]
+        None if run.get("no_commit") or not re.search(r"dirty [1-9]", res["git"]) else "uncommitted changes in the directory") if x]
     dirty = re.search(r"dirty (\d+)", git)
     changed = bool(run.get("read_only") and ((head and run.get("head0") and head.group(1) != run["head0"])
                                              or (dirty and int(dirty.group(1)) > run.get("dirty0", 0))))
@@ -2135,7 +2149,7 @@ def answer_startup(rex, a):
         return False
     if a.choice not in dict(options_on(rex.screen(a.block, 30))):
         die(f"the screen offers no option {a.choice}: look with `rex-crew screen {a.block}`", USAGE)
-    rex.type(a.block, a.choice)
+    pick(rex, a.block, a.choice)
     update_runs(rex, a.block, LIVE, state="open", t0=time.time(), wait_since=None, wait=None, startup_at=time.time(), startup_n={})
     print(f"pressed {a.choice} in the startup dialog of {run['name']}")
     return True
@@ -2153,10 +2167,10 @@ def cmd_answer(rex, a):
         return
     if rec.get("state") == "blocked" and rec.get("kind") != "question" and rec.get("app", "claude-code") != "claude-code":
         # Another agent's dialog: the tool never decides it, but a person who read the screen may pick an option
-        # the screen really offers. The digit and nothing else.
+        # the screen really offers: its digit, and Enter only if the digit merely selected it.
         if a.text or not re.fullmatch(r"[1-9]", a.choice) or not re.search(rf"(?m)^\W*{a.choice}\. \S", rex.screen(a.block, 40)):
             die("this dialog takes one of the option numbers on its screen (`rex-crew screen BLOCK` shows them)", USAGE)
-        rex.type(a.block, a.choice)
+        pick(rex, a.block, a.choice)
         update_runs(rex, a.block, LIVE, state="open", t0=time.time(), wait_since=None, wait=None)
         return
     if rec.get("state") != "blocked" or rec.get("kind") != "question":
@@ -2296,7 +2310,7 @@ def cmd_watch(rex, a):
             die(f"{sock} is not a socket", USAGE)
     except OSError as e:
         die(f"no messaging socket at {sock}: {e}", USAGE)
-    if not mine(rex):
+    if not mine(rex) and not a.stay:
         print("no open workers in this session: nothing to watch")
         return
     # one watch per host and session: two would tell the orchestrator everything twice
@@ -2315,7 +2329,7 @@ def cmd_watch(rex, a):
     print(f"watching {len(mine(rex))} worker(s); messages go to {sock}", flush=True)
     while True:
         runs, now = mine(rex), time.time()
-        if not runs:
+        if not runs and not a.stay:
             print("no open workers left in this session: watch ends", flush=True)
             return
         lines = []
@@ -3075,6 +3089,7 @@ def main():
         q.add_argument("--trust", action="store_true", help="confirm the folder-trust dialog if it names DIR")
         q.add_argument("--verify-timeout", type=int, default=600, help="seconds the verify command may run before it is killed (default 600)")
         q.add_argument("--keep", action="store_true", help="leave the worker's pane open after it finishes")
+        q.add_argument("--no-commit", action="store_true", help="the planner commits: the worker is told not to, and uncommitted changes are not unclean")
         q.add_argument("--preamble", metavar="FILE", help="standing instructions appended to the task (before the report protocol)")
         q.add_argument("--agent", choices=AGENTS, default=None, help="which agent the worker is: claude (Claude Code, default) or codex (Codex CLI)")
         q.add_argument("--role", metavar="ROLE", help="a named role (`rex-crew roles`): standing instructions put before the task, plus the role's "
@@ -3132,6 +3147,7 @@ def main():
     wa.add_argument("--interval", type=int, default=15, help="seconds between two looks (default 15)")
     wa.add_argument("--waiting-after", type=int, default=20, metavar="SECS", help="tell about a waiting worker only once its prompt is open this long (default 20)")
     wa.add_argument("--timeout", type=int, default=8 * 3600, help="stop after this many seconds (default 8 hours)"); wa.set_defaults(fn=cmd_watch)
+    wa.add_argument("--stay", action="store_true", help="keep watching when no worker is open (workers started later are watched too) until --timeout")
     wa.add_argument("--continue-after-limit", action="store_true", help="a worker that stopped at the usage limit gets `continue` 90 s after "
                     "the reset time it showed (once; a reset on another day is left to you)")
     sc = sub.add_parser("screen", help="the last visible lines of a worker's pane")

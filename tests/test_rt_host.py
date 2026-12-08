@@ -186,6 +186,21 @@ class TestFinish(HostBase):
         self.assertIn("ATTENTION: uncommitted changes", out)
         self.assertIn("dirty 1", out)  # .rex-crew/ is kept out of git: only f is dirty
 
+    def test_no_commit_tells_the_worker_and_takes_uncommitted_changes_as_clean(self):
+        env = {**os.environ, **GIT_ENV}
+        repo = self.workdir("repo")
+        subprocess.run(["git", "init", "-q", repo], check=True, env=env)
+        open(f"{repo}/f", "w").write("x")
+        self.script("w1", rec("working"), rec("done"))
+        self.cli("start", "w1", repo, self.task, "--no-commit")
+        with open(f"{repo}/.rex-crew/task-w1.md") as fh:
+            self.assertIn("Do not commit", fh.read())
+        self.report(repo, "w1")
+        code, out, err = self.cli("collect", "w1")
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("uncommitted changes", out)
+        self.assertIn("dirty 1", out)  # the git state is still shown
+
 
 class TestCheckout(HostBase):
     def repo(self, name="repo"):

@@ -103,7 +103,7 @@ before the report protocol; a missing or empty file exits 6 before anything star
 after the workers, and go on with the user:
 
 ```sh
-"$here/rex-crew" watch          # background job; ends by itself when no worker of this session is open any more
+"$here/rex-crew" watch          # background job; ends by itself when no worker of this session is open any more (--stay: keeps running until --timeout)
 ```
 
 It sends one message into your own conversation per change: a worker finished its turn, waits for a permission prompt or a
@@ -307,7 +307,8 @@ exit 1, so read the lines above a worker's summary first.
 | `runs [--all]` | The ledger: workers started in this session (all sessions when none is set), with state, block, session and age. Stored in `REX_CREW_STATE` (default `~/.local/state/rex-crew/runs.json`); a corrupt file is kept as `runs.json.corrupt-<time>`. |
 | `screen BLOCK [LINES]` | The visible end of a pane (no scrollback: long answers belong in the report file). |
 | `close BLOCK` | Close a worker's pane. `run` closes it itself unless `--keep`. |
-| `watch [--interval SECS] [--continue-after-limit]` | In the background: a message into your Claude Code conversation whenever a worker finishes or waits (see above). |
+| `--no-commit` (on `start`/`run`) | You commit yourself: the worker is told not to, and its uncommitted changes do not make it `unclean`. |
+| `watch [--interval SECS] [--stay] [--continue-after-limit]` | In the background: a message into your Claude Code conversation whenever a worker finishes or waits (see above). |
 | `roles [ROLE]` | The roles a worker can take, or one role's file. |
 | `review NAME [--role R[,R2...]] [--agent A] [--base REF] [--as NAME]` | A fresh read-only reviewer on a finished worker's branch, or one per role (see "Review before you merge"). |
 | `fix NAME [--role R] [--agent A] [--verify CMD] [--as NAME]` | A fixer in the worker's checkout on the failed reviews of its current tip; refused while a review still runs or when none failed. |
@@ -349,7 +350,7 @@ Every Codex worker starts with `--no-daemon` (a shared daemon with other feature
 
 The interactive mode, when you need it (`send` follow-ups):
 - Some Codex versions report no status to Rex at all. rex-crew then reads the screen: `esc to interrupt` is working, a numbered dialog is `needs you`, its idle input line twice in a row is done.
-- Startup dialogs: *Folder access* is confirmed with Enter by `--trust` only if the screen names exactly this DIR. *Hooks need review* (only with `--codex-hooks`) is answered as decided (`skip` = key 3, `trust` = key 2). Anything else returns `needs you (startup)` with a line per option: `"$here/rex-crew" answer BLOCK N` presses that digit and nothing else.
+- Startup dialogs: *Folder access* is confirmed with Enter by `--trust` only if the screen names exactly this DIR. *Hooks need review* (only with `--codex-hooks`) is answered as decided (`skip` = key 3, `trust` = key 2). Anything else returns `needs you (startup)` with a line per option: `"$here/rex-crew" answer BLOCK N` presses that digit; when the digit only moved the selection (Codex), Enter confirms it. The same holds for `--codex-hooks`.
 - Permission prompts of a Codex worker are never approved for you, whatever the policy says; with `-a never` there should be none.
 
 Build with one, review with the other:

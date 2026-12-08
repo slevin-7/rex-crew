@@ -29,7 +29,7 @@ report:
 **Delegate and get a report back.** One call puts a task file on the host, starts the worker, waits on the
 worker's own Rex status, and returns its report (`STATUS`, `CHANGED`, `VERIFIED`, `COMMIT`, `OPEN`, `NEXT`), the
 last commit, whether the tree is dirty, and the exit status of your `--verify` command. "Done" is never taken on
-trust: a missing report, a failed verify or uncommitted files make the result `unclean`.
+trust: a missing report, a failed verify or uncommitted files make the result `unclean` (with `--no-commit` the planner commits, and uncommitted files are expected).
 
 **Roles.** `--role reviewer` gives a worker standing instructions plus its agent, model and budget, so the task file
 only says what is specific to this task. Twelve roles ship (`builder`, `explorer`, `reviewer`, `security`, `tester`,
@@ -186,7 +186,7 @@ The orchestrator's context is the expensive part: everything it reads stays ther
 export REX_CREW_HOST=buildbox
 export REX_CREW_SESSION=$(rex-crew session my-task)     # creates the session on the host if missing
 
-rex-crew run NAME /abs/dir task.md [--role R] [--budget B] [--policy F] [--verify CMD] [--verify-timeout SEC] [--trust] [--keep] [--preamble F] [--brief] [--agent claude|codex] [--codex-exec] [--codex-hooks skip|trust] [--subagent-model M] [--advisor M] [-- AGENT_ARGS]
+rex-crew run NAME /abs/dir task.md [--role R] [--budget B] [--policy F] [--verify CMD] [--verify-timeout SEC] [--trust] [--keep] [--no-commit] [--preamble F] [--brief] [--agent claude|codex] [--codex-exec] [--codex-hooks skip|trust] [--subagent-model M] [--advisor M] [-- AGENT_ARGS]
 
 # several at once: one checkout each, start all, collect
 A=$(rex-crew checkout api /abs/repo --copy .env.example)   # git worktree on branch crew/api
@@ -215,7 +215,7 @@ rex-crew runs                        # ledger of started workers, kept on disk a
 # runs.json.corrupt-<time>, never overwritten (the newest 5 are kept, older ones are removed); a rex call that gets no answer
 # within REX_CREW_TIMEOUT seconds (default 120) stops with an error naming the host, and a `start` that failed half way closes its pane; a state path that cannot be written stops `start` before any pane opens.
 rex-crew status [BLOCK] [--full]    # every reporting pane: state and open question; BLOCK or --full print the whole prompt; blocked: how long it waits
-rex-crew watch [--continue-after-limit]   # in the background from Claude Code: a message into its conversation whenever a worker finishes or waits
+rex-crew watch [--stay] [--continue-after-limit] # in the background from Claude Code: a message into its conversation whenever a worker finishes or waits
 rex-crew collect --waiting-after 120 --stalled-after 600   # LONG WAIT line for a prompt open that long; names a worker whose screen did not change (also on run)
 rex-crew strays [--adopt | --close]  # panes no ledger entry knows (a start killed half way): list; adopt or close those a recent start claimed
 ```

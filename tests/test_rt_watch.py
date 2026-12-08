@@ -91,6 +91,11 @@ class Watch(Base):
         self.assertEqual(code, 0, out + err)
         self.assertIn("nothing to watch", out)
 
+    def test_stay_keeps_watching_without_open_workers(self):
+        code, out, err = self.watch("--stay", "--timeout", "30")
+        self.assertEqual(code, 3, out + err)  # ran until its timeout instead of ending at once
+        self.assertNotIn("nothing to watch", out)
+
     def test_needs_a_socket(self):
         self.script("w1", rec("working"))
         self.assertEqual(self.cli("start", "w1", self.workdir(), self.task)[0], 0)

@@ -302,6 +302,13 @@ class Startup(Codex):
             self.assertEqual(self.keys(), [("text", digit)], decision + out + err)
             self.assertIn(f"codex hooks dialog: {decision}", self.ledger_runs()[-1]["approved"][0])
 
+    def test_hooks_dialog_digit_that_only_selects_is_confirmed_with_enter(self):
+        self.start("w1", [], None, "--codex-hooks", "trust")
+        self.set_output("w1", HOOKS_DIALOG.replace("› 1.", "  1.").replace("  2. Trust", "› 2. Trust"))
+        self.old("w1", 20)
+        self.collect()
+        self.assertEqual(self.keys(), [("text", "2"), ("key", "enter")])
+
     def test_hooks_dialog_twice_with_ask_is_handed_back_each_time(self):
         self.start("w1")
         for _ in range(2):
@@ -429,7 +436,7 @@ class Turn(Codex):
         self.assertEqual(self.keys(), [])
         code, out, err = self.cli("answer", b, "1")
         self.assertEqual(code, 0, out + err)
-        self.assertEqual(self.keys(), [("text", "1")])  # the digit and nothing else
+        self.assertEqual(self.keys(), [("text", "1")] + [("key", "enter")])  # the selection stayed on 1: Enter confirms
 
     def test_the_record_decides_too_a_claude_started_pane_that_reports_codex(self):
         d = self.workdir("w1")
