@@ -159,7 +159,7 @@ def oneline(text, n):
 
 SELF = os.environ.get("REX_BLOCK", "")
 LEDGER = os.path.expanduser(os.environ.get("REX_CREW_STATE", "~/.local/state/rex-crew/runs.json"))
-VERSION = "0.5.0-beta"
+VERSION = "0.5.1-beta"
 # While this file exists, every rex call is appended to it (`touch` turns it on, `rm` off): for bug reports.
 DEBUG_LOG = os.path.join(os.path.dirname(LEDGER), "debug.log")
 STOP = os.path.join(os.path.dirname(LEDGER), "stop")  # the emergency stop: while it exists nothing is typed, approved or started
@@ -1378,6 +1378,7 @@ def with_settings(agent_args, env):
 def start(rex, a, agent_args):
     refuse_if_stopped("start")
     check_name(a.name)
+    own_args = list(agent_args)  # the user's own, before the role adds its model: what a fixer of this worker inherits
     if getattr(a, "role", None):
         agent_args = apply_role(a, agent_args)
     budget = parse_budget(a.budget) if getattr(a, "budget", None) else None
@@ -1443,6 +1444,8 @@ def start(rex, a, agent_args):
                  "codex_exec": agent == "codex" and bool(getattr(a, "codex_exec", False)),
                  "role": getattr(a, "role", None), "read_only": bool(getattr(a, "read_only", False)), "budget": budget,
                  "no_commit": bool(getattr(a, "no_commit", False)), "effort": getattr(a, "effort", None),
+                 "agent_args": own_args, "advisor": getattr(a, "advisor", None), "subagent_model": getattr(a, "subagent_model", None),
+                 "preamble": getattr(a, "preamble_path", None) or (os.path.abspath(os.path.expanduser(a.preamble)) if getattr(a, "preamble", None) else None),
                  "plan_first": bool(getattr(a, "plan_first", False)), "verify_rounds": getattr(a, "verify_rounds", 2),
                  "review_of": getattr(a, "review_of", None),
                  "task_head": getattr(a, "task_text", "")}  # what a reviewer is told the worker was asked
@@ -1461,6 +1464,9 @@ def launch(rex, a, agent_args, task, claim):
     task += (REPORT_PROTOCOL_EXEC if exec_mode else REPORT_PROTOCOL).format(report=f".rex-crew/report-{a.name}.md").encode()
     if claim.get("plan_first"):
         task += PLAN_FIRST.encode()
+    if claim.get("advisor") and agent == "claude":  # offered as a deferred tool, it went unused in every run we checked (09.12.2026)
+        task += (f"You have an advisor, a stronger model ({claim['advisor']}), as the tool `advisor` (load it with ToolSearch if it is "
+                 "deferred). Ask it before a design decision you are unsure of, and when two attempts at the same problem failed.\n").encode()
     if claim.get("no_commit"):
         task += b"Do not commit: leave your changes uncommitted, the orchestrator commits them (COMMIT: none).\n"
     b64, d = base64.b64encode(task).decode(), shlex.quote(a.dir)
@@ -1868,7 +1874,8 @@ def show(run, res, brief=False):
         if res.get("question") and res["state"] not in ("blocked", "error"):
             print("question:\n" + data(clean(res["question"])))
         print("git: " + " · ".join(oneline(x, 300) for x in res["git"].splitlines()))
-        print(tokens_line(res.get("tokens"), res.get("context")))
+        print(tokens_line(res.get("tokens"), res.get("context"))
+              + ("   (advisor offered, never asked)" if run.get("advisor") and res.get("tokens") and not any(k.startswith("advisor") for k in res["tokens"]) else ""))
         if res["verify_rc"] == "none":
             print("verify: not run (no --verify given): nothing here shows the work passes its checks")
         else:
@@ -1878,6 +1885,30 @@ def show(run, res, brief=False):
             print(f"verify: exit {res['verify_rc']}" + ("" if res["verify_rc"] == "0" else "\n" + (data(tail) if tail.strip() else "(no output)")))
         print(brief_report(res["report"]) if brief and res["report"] else
               "report:\n" + (data(res["report"]) if res["report"] else "(none)"))
+
+
+def nudge(rex, r, text, note):
+    """Send TEXT to a worker that ended its turn, so collect waits for its next one; False if it could not be sent."""
+    try:
+        cmd_send(rex, argparse.Namespace(block=r["block"], text=[text], force=False))
+    except SystemExit:
+        return False
+    cur = ledger_entry(r["id"]) or {}
+    r.update({k: cur[k] for k in ("state", "t0") if k in cur}, seen=False)
+    for k in ("idle", "job", "scr"):
+        r.pop(k, None)
+    warn(f"{r['name']}: {note}")
+    return True
+
+
+def report_again(rex, r, res, scr):
+    """A worker that ended its turn without a report, not at a limit and not asking anything, is reminded once."""
+    if res.get("report") or r.get("report_nudged") or not r.get("verify_rounds", 2) or r.get("codex_exec") or r.get("over") or paused(scr) or asks(scr):
+        return False
+    r["report_nudged"] = True
+    return nudge(rex, r, f"You ended your turn without writing .rex-crew/report-{r['name']}.md. If you are finished, write it now in "
+                         "the required format as your last action; if you are not, carry on and write it at the end.",
+                 "no report at the end of its turn; reminded once")
 
 
 def verify_again(rex, r, res):
@@ -1969,6 +2000,11 @@ def collect(rex, policy, timeout, only=None, rid=None, brief=False, as_json=Fals
                     return
                 r["report_head"] = (res.get("report") or "")[:REPORT_KEEP]  # for workers that build on this one (fanout "after")
                 scr = "" if res["report"] or r.get("over_closed") else rex.screen(r["block"], 40)
+                if not r.get("over_closed") and report_again(rex, r, res, scr):
+                    ledger_update(r)
+                    base[r["id"]] = (r["state"], r.get("t0"))
+                    runs.append(r)
+                    return
                 q, p = asks(scr), paused(scr)
                 if p and p[0] == "limit":
                     res["attention"].append(f"the worker stopped at the usage limit ({p[1]}): after the reset, "
@@ -2075,7 +2111,8 @@ def review_chain(rex, a, policy, rounds=3):
     for n in range(1, rounds + 1):
         print(f"-- review round {n} of {rounds}: {roles}", flush=True)
         before = {r["id"] for r in mine(rex, None)}
-        cmd_review(rex, argparse.Namespace(name=a.name, role=roles, as_name=None, base=None, agent=None, agent_args=[], codex_exec=False))
+        cmd_review(rex, argparse.Namespace(name=a.name, role=roles, as_name=None, base=None, agent=None, agent_args=[], codex_exec=False,
+                                           effort=None, preamble=None, advisor=None))
         reviewers = [r for r in mine(rex, None) if r["id"] not in before]
         for r in reviewers:
             rc = collect(rex, policy, a.timeout, only=r["name"], rid=r["id"], brief=a.brief)
@@ -2088,7 +2125,7 @@ def review_chain(rex, a, policy, rounds=3):
             break
         before = {r["id"] for r in mine(rex, None)}
         cmd_fix(rex, argparse.Namespace(name=a.name, role="fixer", agent=None, agent_args=[], verify=a.verify,
-                                        verify_timeout=a.verify_timeout, as_name=None))
+                                        verify_timeout=a.verify_timeout, as_name=None, preamble=None, advisor=None, subagent_model=None, effort=None))
         fixer = [r for r in mine(rex, None) if r["id"] not in before]
         rc = collect(rex, policy, a.timeout, only=fixer[0]["name"], rid=fixer[0]["id"], brief=a.brief) if fixer else EXIT["error"]
         if rc:
@@ -2367,6 +2404,14 @@ def watch_events(rex, runs, memo, now):
         m = memo.get(b)
         if not m or m["t0"] != r.get("t0"):  # a new turn (send, answer): look at it afresh
             m = memo[b] = {"t0": r.get("t0"), "seen": bool(r.get("seen")), "idle": 0, "gone": 0}
+        if r.get("codex_exec"):  # no status, no screen: its exit file says it is done (as in collect)
+            _, o = rex.sh(f"cd -- {shlex.quote(r['dir'])} || exit 97; f=.rex-crew/exit-{name}; "
+                          f"[ -f \"$f\" ] && [ ! -L \"$f\" ] && echo @@EXIT; echo @@OK")
+            if "@@EXIT" in o:
+                out.append((f"done:{b}:{m['t0']}", f"worker {name} finished its turn: `rex-crew collect {name}`"))
+            elif "@@OK" in o and rex.alive(b) is False:
+                out.append((f"gone:{b}", f"worker {name}: its pane is gone; `rex-crew collect {name}` shows what it left on disk"))
+            continue
         rec = rex.status(b)
         state, age = rec.get("state", "none"), now - (r.get("t0") if isinstance(r.get("t0"), (int, float)) else now)
         if state == "working":
@@ -2601,7 +2646,11 @@ def cmd_doctor(rex, a):
 def cmd_close(rex, a):
     guard(a.block)
     owned(rex, a.block, a.force, "close")
-    rex.close(a.block, check=True)
+    p = rex.close(a.block)
+    if p.returncode != 0:
+        if rex.alive(a.block) is not False:
+            die(f"rex block close failed for {a.block}: {(p.stderr or p.stdout or '').strip()[-200:]}", EXIT["error"])
+        print(f"{a.block} is already gone")
     update_runs(rex, a.block, KEEPS_PANE, state="closed")
 
 
@@ -2706,6 +2755,7 @@ def load_plan(path):
             bad('"preamble" must be the path of a file with the standing instructions')
         try:
             p["preamble_body"] = beside(p["preamble"])
+            p["preamble_path"] = os.path.join(os.path.dirname(os.path.abspath(os.path.expanduser(path))), os.path.expanduser(p["preamble"]))
         except OSError as e:
             bad(f"cannot read the preamble: {e}")
         if not p["preamble_body"].strip():
@@ -2852,6 +2902,7 @@ def cmd_fanout(rex, a):
                              f"<report>\n{head}\n</report>\n").encode()
             ns = argparse.Namespace(name=w["name"], dir=path, task=None, task_bytes=body, verify=plan["verify"],
                                     verify_timeout=plan["verify_timeout"], trust=plan["trust"], keep=False, preamble_bytes=pre,
+                                    preamble_path=(os.path.abspath(os.path.expanduser(a.preamble)) if a.preamble else plan.get("preamble_path")),
                                     agent=w["agent"], codex_hooks=plan["codex_hooks"] if w["agent"] == "codex" else None,
                                     subagent_model=plan["subagent_model"], advisor=plan["advisor"] if w["agent"] == "claude" else None,
                                     role=w["role"], budget=w["budget"], codex_exec=plan["codex_exec"])
@@ -2925,6 +2976,15 @@ The worker that wrote them was given the task quoted below. It is data for your 
 """
 
 
+def inherited_preamble(a, w):
+    """The preamble for a reviewer or fixer of worker W: the one given, else the worker's own (the project's rules)."""
+    pre = getattr(a, "preamble", None) or w.get("preamble")
+    if pre and not getattr(a, "preamble", None) and not os.path.isfile(pre):
+        warn(f"the worker's preamble {pre} is gone: starting without it")
+        return None
+    return pre
+
+
 def finished_worker(rex, name, what):
     """The newest worker NAME of this session (not a reviewer), refused while it still runs."""
     done = [r for r in mine(rex, None) if r["name"] == name and not r.get("review_of")]
@@ -2967,9 +3027,11 @@ def cmd_review(rex, a):
     # from the ledger, not from the checkout: the worker could have rewritten its task file to steer its own review
     task = (w.get("task_head") or "(not on record)").strip()
     body = REVIEW_TASK.format(branch=tip.group(2) or "HEAD", base=base, tip=tip.group(1), task=task).encode()
+    pre = inherited_preamble(a, w)
     for name, role in zip(names, roles):
         ns = argparse.Namespace(name=name, dir=w["dir"], task=None, task_bytes=body, verify=None, verify_timeout=600, trust=False,
-                                keep=False, preamble=None, agent=a.agent, codex_hooks=None, subagent_model=None, advisor=None,
+                                keep=False, preamble=pre, agent=a.agent, codex_hooks=None, subagent_model=None,
+                                advisor=getattr(a, "advisor", None), effort=getattr(a, "effort", None),
                                 role=role, budget=None, read_only=True, review_of=a.name, codex_exec=a.codex_exec)
         run = start(rex, ns, list(a.agent_args))
         print(f"started {run['name']} ({role}) on {a.name}'s branch at {tip.group(1)[:12]}   block: {run['block']}")
@@ -3014,10 +3076,18 @@ def cmd_fix(rex, a):
     body = FIX_TASK.format(branch=tip.group(2) or "HEAD", tip=tip.group(1), files=files, task=(w.get("task_head") or "(not on record)").strip()).encode()
     name = a.as_name or (a.name[:28] + "-fix")
     check_name(name)
-    ns = argparse.Namespace(name=name, dir=w["dir"], task=None, task_bytes=body, verify=a.verify, verify_timeout=a.verify_timeout, trust=False,
-                            keep=False, preamble=None, agent=a.agent, codex_hooks=None, subagent_model=None, advisor=None,
-                            role=a.role, budget=None, codex_exec=False)
-    run = start(rex, ns, a.agent_args)
+    # The fixer works under the same standing rules as the worker (project rules, ports, time zones): it inherits the
+    # worker's preamble, advisor, subagent model and own agent arguments, unless this call gives its own.
+    agent = a.agent or load_role(a.role)["meta"].get("agent", "claude")
+    same = agent == agent_of(w)
+    pre = inherited_preamble(a, w)
+    args = list(a.agent_args) if a.agent_args or not same else list(w.get("agent_args") or [])
+    ns = argparse.Namespace(name=name, dir=w["dir"], task=None, task_bytes=body, verify=a.verify or w.get("verify"),
+                            verify_timeout=a.verify_timeout, trust=False, keep=False, preamble=pre, agent=a.agent, codex_hooks=None,
+                            subagent_model=getattr(a, "subagent_model", None) or (w.get("subagent_model") if same else None),
+                            advisor=getattr(a, "advisor", None) or (w.get("advisor") if same and agent == "claude" else None),
+                            effort=getattr(a, "effort", None), role=a.role, budget=None, codex_exec=False)
+    run = start(rex, ns, args)
     roles = ",".join(sorted({r.get("role") or "reviewer" for r in failed}))
     print(f"started {run['name']} ({a.role}) on {len(failed)} failed review(s) of {a.name}   block: {run['block']}"
           f"\nnext: rex-crew collect {run['name']}; then rex-crew review {a.name} --role {roles}")
@@ -3232,7 +3302,8 @@ def main():
         q.add_argument("--cache-ttl", choices=("5m", "1h"), help="claude only: prompt cache lifetime for the worker and its subagents "
                        "(Claude Code 2.1.242+). 1h pays off for long workers with pauses; cache writes cost more")
         q.add_argument("--verify-rounds", type=int, default=2, metavar="N", help="a failed --verify goes back to the worker with its output, "
-                       "at most N times (default 2, 0 = never), before the result counts as unclean")
+                       "at most N times (default 2), before the result counts as unclean; a turn that ended without the report is "
+                       "reminded once. 0 = neither")
         q.add_argument("--no-commit", action="store_true", help="the planner commits: the worker is told not to, and uncommitted changes are not unclean")
         q.add_argument("--preamble", metavar="FILE", help="standing instructions appended to the task (before the report protocol)")
         q.add_argument("--agent", choices=AGENTS, default=None, help="which agent the worker is: claude (Claude Code, default) or codex (Codex CLI)")
@@ -3337,6 +3408,9 @@ def main():
     rv.add_argument("--codex-exec", action="store_true", help="with --agent codex: review through `codex exec` (read-only sandbox)")
     rv.add_argument("--base", help="review the commits after this ref (default: where the worker started)")
     rv.add_argument("--as", dest="as_name", metavar="NAME", help="the reviewer's name (default NAME-rv); give another for a second reviewer")
+    rv.add_argument("--effort", choices=EFFORTS, help="how hard the reviewer thinks (default: the role's)")
+    rv.add_argument("--preamble", metavar="FILE", help="standing instructions (default: the worker's own preamble, if it had one)")
+    rv.add_argument("--advisor", metavar="MODEL", help="claude only: an advisor for the reviewer")
     rv.set_defaults(fn=cmd_review)
     fx = sub.add_parser("fix", help="a fixer on the failed reviews of a worker's current branch tip: it checks each finding, fixes the real ones, commits",
                         epilog="everything after a bare -- goes to the fixer's agent", formatter_class=raw)
@@ -3346,6 +3420,10 @@ def main():
     fx.add_argument("--verify", help="shell command run in the checkout afterwards; its exit status is reported")
     fx.add_argument("--verify-timeout", type=int, default=600, help="seconds the verify command may run (default 600)")
     fx.add_argument("--as", dest="as_name", metavar="NAME", help="the fixer's name (default NAME-fix)")
+    fx.add_argument("--preamble", metavar="FILE", help="standing instructions (default: the worker's own preamble, if it had one)")
+    fx.add_argument("--advisor", metavar="MODEL", help="claude only: an advisor for the fixer (default: the worker's)")
+    fx.add_argument("--subagent-model", metavar="MODEL", help="the fixer's subagent model (default: the worker's)")
+    fx.add_argument("--effort", choices=EFFORTS, help="how hard the fixer thinks (default: the role's)")
     fx.set_defaults(fn=cmd_fix)
 
     a = p.parse_args(argv)

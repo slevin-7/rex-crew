@@ -213,7 +213,8 @@ change), or `deny` to cancel. No policy ever approves a plan. A Codex worker end
 
 **A failed verify goes back.** With `--verify`, a failed check is sent to the worker with the end of its output, and the
 worker fixes it and reports again: at most `--verify-rounds` times (default 2, `0` = never), then the result is unclean.
-Not for `--codex-exec` workers, reviewers, or a worker over its budget. stderr says each round.
+Not for `--codex-exec` workers, reviewers, or a worker over its budget. stderr says each round. A worker that ends its
+turn without writing the report (not at a limit, not asking you) is reminded once; `--verify-rounds 0` turns both off.
 
 **Lessons.** Every report ends with `LEARNED:` (one line per lesson for the next worker in this role, or `none`);
 `--brief` shows it when there is one. Workers only propose: you decide what goes into the role file
@@ -242,6 +243,11 @@ decides. Anything else that needs you stops the chain with its usual exit code.
 "$here/rex-crew" fix api --verify 'npm test'    # after a failed review: a fixer gets the failed reports' paths, fixes the real findings, commits
 "$here/rex-crew" integrate /abs/repo api --require-review --verify 'npm test'
 ```
+
+Reviewers and fixers work under the worker's rules: they inherit its `--preamble` (a fixer also its advisor, subagent
+model, own agent arguments and `--verify`), unless the call gives its own. Both take `--effort`, `--preamble` and
+`--advisor`. With `--advisor`, the worker is told it has one: offered silently it went unused in every run we checked,
+and the `tokens:` line says `advisor offered, never asked` when that happens again.
 
 The reviewer gets the commits after the point where the worker started (`--base REF` otherwise) and the worker's own
 task. A missing `VERDICT` line counts as not passed. `integrate --require-review` merges nothing unless every branch's

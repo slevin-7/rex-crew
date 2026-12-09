@@ -9,10 +9,10 @@ PERM = lambda cmd: rec("blocked", "permission", "permission approve Bash: " + cm
 
 
 class Collect(Base):
-    def start(self, name, script):
+    def start(self, name, script, *extra):
         d = self.workdir(name)
         self.script(name, *script)
-        self.assertEqual(self.cli("start", name, d, self.task)[0], 0)
+        self.assertEqual(self.cli("start", name, d, self.task, *extra)[0], 0)
         return d
 
     def run_of(self, name):
@@ -93,7 +93,7 @@ class Collect(Base):
 
     # (d) the printed state must be the state that counts
     def test_unclean_result_is_not_shown_as_done(self):
-        self.start("w1", [rec("working"), rec("done")])  # no report file
+        self.start("w1", [rec("working"), rec("done")], "--verify-rounds", "0")  # no report file, no reminder
         code, out, _ = self.cli("collect", "--timeout", "1")
         self.assertEqual(code, 1)
         self.assertNotIn("state: done", out)

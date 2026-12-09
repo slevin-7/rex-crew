@@ -15,7 +15,7 @@ class Table(Base):
     def start(self, name, *records):
         d = self.workdir(name)
         self.script(name, *records)
-        self.assertEqual(self.cli("start", name, d, self.task)[0], 0)
+        self.assertEqual(self.cli("start", name, d, self.task, "--verify-rounds", "0")[0], 0)  # unclean at once: no reminder
         return d
 
     def test_table_has_a_code_for_usage_apart_from_the_states(self):
@@ -23,8 +23,14 @@ class Table(Base):
         self.assertNotIn(self.mod.USAGE, self.mod.EXIT.values())
 
     def test_failed_host_call_is_an_error_not_unclean(self):
-        code, out, err = self.cli("close", "--force", "b99")  # the fake host: no such block (--force: the point is the host call, not ownership)
+        with mock.patch.object(self.mod.Rex, "alive", lambda rex, b: None):  # the host does not answer at all
+            code, out, err = self.cli("close", "--force", "b99")  # (--force: the point is the host call, not ownership)
         self.assertEqual(code, 4, out + err)
+
+    def test_closing_a_pane_that_is_already_gone_says_so(self):
+        code, out, err = self.cli("close", "--force", "b99")  # the fake host lists no such block
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("already gone", out)
 
     def test_missing_rex_binary_is_an_error_without_traceback(self):
         empty = self.workdir("nobin")

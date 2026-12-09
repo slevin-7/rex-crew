@@ -193,3 +193,59 @@ class ReviewChainRuns(Waves):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+import subprocess  # noqa: E402
+
+
+class Inherit(Base):
+    repo = ti.FocusReview.repo
+
+    def finished(self, d, *extra):
+        self.script("w1", rec("working"), rec("done"))
+        self.assertEqual(self.cli("start", "w1", d, self.task, *extra)[0], 0)
+        subprocess.run(["git", "-C", d, *GIT, "commit", "-q", "--allow-empty", "-m", "work"], check=True)
+        self.report(d, "w1")
+        self.assertEqual(self.cli("collect", "w1")[0], 0)
+
+    def test_reviewer_and_fixer_inherit_the_preamble_and_take_effort(self):
+        d = self.repo("w1")
+        pre = os.path.join(self.tmp.name, "rules.md")
+        with open(pre, "w") as f:
+            f.write("DB port is 54329; tests run in both time zones\n")
+        self.finished(d, "--preamble", pre, "--advisor", "opus")
+        self.script("w1-rv", rec("working"), rec("done"))
+        code, out, err = self.cli("review", "w1", "--effort", "high")
+        self.assertEqual(code, 0, out + err)
+        with open(f"{d}/.rex-crew/task-w1-rv.md") as f:
+            self.assertIn("DB port is 54329", f.read())
+        self.assertIn("--effort high", self.fake()["blocks"][self.block_of("w1-rv")]["prog"][-1])
+        self.report(d, "w1-rv", "STATUS: done\nCHANGED: none\nVERDICT: fail\n")
+        self.cli("collect")
+        self.script("w1-fix", rec("working"))
+        code, out, err = self.cli("fix", "w1", "--effort", "medium")
+        self.assertEqual(code, 0, out + err)
+        with open(f"{d}/.rex-crew/task-w1-fix.md") as f:
+            t = f.read()
+        self.assertIn("DB port is 54329", t)
+        self.assertIn("You have an advisor", t)
+        line = self.fake()["blocks"][self.block_of("w1-fix")]["prog"][-1]
+        self.assertIn("--advisor opus", line)
+        self.assertIn("--effort medium", line)
+
+
+class WatchExec(Base):
+    def test_a_codex_exec_worker_is_never_silent_and_is_told_done_by_its_exit_file(self):
+        d = self.workdir()
+        self.script("w1")
+        with __import__("unittest").mock.patch.object(self.mod, "have_agent", lambda agent: ""):
+            self.cli("start", "w1", d, self.task, "--agent", "codex", "--codex-exec")
+        runs = self.ledger_runs()
+        rex = self.mod.Rex(None, "s1")
+        now = runs[-1]["t0"] + 600
+        self.assertEqual(self.mod.watch_events(rex, runs, {}, now), [])  # working: no "startup dialog?" alarm
+        os.makedirs(f"{d}/.rex-crew", exist_ok=True)
+        with open(f"{d}/.rex-crew/exit-w1", "w") as f:
+            f.write("0\n")
+        lines = [l for _, l in self.mod.watch_events(rex, runs, {}, now)]
+        self.assertEqual(lines, ["worker w1 finished its turn: `rex-crew collect w1`"])
