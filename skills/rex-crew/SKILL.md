@@ -414,4 +414,4 @@ Tested on real hosts with codex-cli 0.159.3 and 0.172.0, both modes.
 
 - Plugins and hooks of the host's Claude Code apply to workers. Turn one off with
   `-- --settings '{"enabledPlugins":{"NAME@MARKET":false}}'`.
-- A worker started in a new folder asks whether to trust it. `--trust` confirms that dialog only if it names `DIR`.
+- A worker started in a new folder asks whether to trust it. `--trust` confirms that dialog only if it names `DIR`. Claude Code then asks once more for every `--add-dir` directory (*Adding a new directory*); `--trust` confirms that one too, but only for a directory the call itself passed with `--add-dir`. These dialogs report no status: `watch` reads the screen and says `waits in a startup dialog` at once.

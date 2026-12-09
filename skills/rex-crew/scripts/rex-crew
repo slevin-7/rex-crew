@@ -625,6 +625,8 @@ def input_region(scr, below=False):
     return lines[rules[-2] + 1:rules[-1]] if len(rules) >= 2 else lines[-15:]
 
 
+ADD_DIR_DIALOG = re.compile(r"Adding a new directory:", re.I)
+STARTUP_DIALOG = re.compile(r"Adding a new directory:|trust this folder|hooks need review", re.I)
 DIALOG_WORDS = re.compile(r"do you want to|would you like to|esc to cancel|enter to (select|confirm)|trust this folder|do you trust|hooks? needs? review", re.I)
 
 
@@ -1005,10 +1007,26 @@ def once_option(scr):
 
 # ---- one worker --------------------------------------------------------------------------------------
 
+def add_dirs(run):
+    """The directories the worker was given with --add-dir (Claude Code takes several after one flag), absolute."""
+    args, out, on = run.get("agent_args") or run.get("claude_args") or [], [], False
+    for x in map(str, args):
+        if x == "--add-dir":
+            on = True
+        elif x.startswith("--add-dir="):
+            out.append(x.split("=", 1)[1]); on = False
+        elif on and not x.startswith("-"):
+            out.append(x)
+        else:
+            on = False
+    out = [d if d.startswith("/") else os.path.join(run.get("dir") or "", d) for d in out]
+    return [os.path.normpath(d) for d in out if d]
+
+
 def names_dir(scr, run):
     """Does the screen name this worker's directory, and exactly it? A dialog for /x/work2, /x/work/sub or /y/x/work is another
     directory. A path wrapped over two lines still counts: whitespace may sit between any two characters."""
-    for d in (run.get("dir"), run.get("real")):
+    for d in run.get("dirs") or (run.get("dir"), run.get("real")):
         d = (d or "").rstrip("/")
         if d and re.search(r"(?<![\w.\-/])" + r"\s*".join(re.escape(c) for c in d) + r"(?![\w.\-]|/[\w.\-])", scr):
             return True
@@ -1020,6 +1038,18 @@ def trust(rex, run):
     if time.time() - run.get("trust_at", 0) < 10:
         return True  # we pressed a moment ago; give the dialog time to close instead of pressing again
     scr = rex.screen(run["block"], 16)
+    if run.get("trust") and ADD_DIR_DIALOG.search(scr):
+        # Asked once per --add-dir directory after the folder dialog (seen 09.12.2026); not reported as a status.
+        # --trust covers the directories the call itself named, nothing else.
+        dirs = add_dirs(run)
+        if not (dirs and names_dir(scr[ADD_DIR_DIALOG.search(scr).start():], {"dirs": dirs})):
+            return False
+        rex.key(run["block"], "down")  # the default is "No, start without it"
+        time.sleep(1)
+        rex.key(run["block"], "enter")
+        run.setdefault("approved", []).append("added directory: " + ", ".join(dirs))
+        run["t0"] = run["trust_at"] = time.time()
+        return True
     # Claude Code names the physical directory (the symlink resolved), the task gave the path it was started with.
     if not (run.get("trust") and "trust" in scr.lower() and names_dir(scr, run)):
         return False
@@ -2441,6 +2471,9 @@ def watch_events(rex, runs, memo, now):
                         f"worker {name} waits for {what}: `rex-crew status {b}`"))
         elif state == "error":
             out.append((f"error:{b}:{m['t0']}", f"worker {name} reports an error: `rex-crew collect {name}`"))
+        elif state == "none" and age > 20 and STARTUP_DIALOG.search(rex.screen(b, 30)):
+            # Claude Code's dialogs before its first turn (folder, --add-dir) report no status: only the screen shows them
+            out.append((f"dialog:{b}:{m['t0']}", f"worker {name} waits in a startup dialog: `rex-crew status {b}`"))
         elif state == "none" and age > 60 and not m["seen"]:
             out.append((f"silent:{b}:{m['t0']}", f"worker {name} has reported nothing since it started (a startup dialog?): `rex-crew collect {name}`"))
     return out

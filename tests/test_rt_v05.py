@@ -1,6 +1,7 @@
 """0.5.0: effort, plan first, prompt cache lifetime, a failed verify sent back, LEARNED, the worker cap, reports for
 the workers that come after, and run --review. Run: python3 -m unittest tests/test_rt_v05.py"""
 import json, os, sys, unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_rt_codex as rc  # noqa: E402  (module import: its test classes must not run twice)
@@ -249,3 +250,53 @@ class WatchExec(Base):
             f.write("0\n")
         lines = [l for _, l in self.mod.watch_events(rex, runs, {}, now)]
         self.assertEqual(lines, ["worker w1 finished its turn: `rex-crew collect w1`"])
+
+
+ADD_DIR = ("────────\n Adding a new directory:\n {d}\n This session hasn't worked here before. Is this a directory you created or one\n"
+           " you trust?\n ❯ No, start without it\n   Yes, add it\n Enter to confirm · Esc to exit\n")
+
+
+class FakeScreen:
+    def __init__(self, scr):
+        self.scr, self.keys = scr, []
+
+    def screen(self, block, n=0):
+        return self.scr
+
+    def key(self, block, k):
+        self.keys.append(k)
+
+    def status(self, block):
+        return {}
+
+
+class AddDir(Base):
+    def run_of(self, *args, trust=True):
+        return {"name": "w1", "block": "b1", "dir": "/w/x", "trust": trust, "agent_args": list(args), "t0": 0}
+
+    def test_add_dirs_are_read_from_the_agent_arguments(self):
+        r = self.run_of("--model", "x", "--add-dir", "/a", "rel", "--add-dir=/b", "--verbose", "/c")
+        self.assertEqual(self.mod.add_dirs(r), ["/a", "/w/x/rel", "/b"])
+
+    def test_trust_confirms_the_dialog_of_a_directory_the_call_added(self):
+        rex = FakeScreen(ADD_DIR.format(d="/Users/albert/code"))
+        r = self.run_of("--permission-mode", "auto", "--add-dir", "/Users/albert/code")
+        with mock.patch.object(self.mod.time, "sleep"):
+            self.assertTrue(self.mod.trust(rex, r))
+        self.assertEqual(rex.keys, ["down", "enter"])
+        self.assertIn("added directory: /Users/albert/code", r["approved"])
+
+    def test_a_directory_the_call_did_not_add_or_no_trust_goes_to_a_person(self):
+        for scr, r in ((ADD_DIR.format(d="/Users/albert/code2"), self.run_of("--add-dir", "/Users/albert/code")),
+                       (ADD_DIR.format(d="/Users/albert/code"), self.run_of("--add-dir", "/Users/albert/code", trust=False)),
+                       (ADD_DIR.format(d="/Users/albert/code"), self.run_of())):
+            rex = FakeScreen(scr)
+            self.assertFalse(self.mod.trust(rex, r))
+            self.assertEqual(rex.keys, [])
+
+    def test_watch_reports_a_startup_dialog_at_once(self):
+        rex = FakeScreen(ADD_DIR.format(d="/Users/albert/code"))
+        runs = [{"name": "w1", "block": "b1", "dir": "/w/x", "t0": 1000}]
+        lines = [l for _, l in self.mod.watch_events(rex, runs, {}, 1030)]
+        self.assertEqual(lines, ["worker w1 waits in a startup dialog: `rex-crew status b1`"])
+        self.assertEqual(self.mod.watch_events(FakeScreen("$ "), runs, {}, 1030), [])
