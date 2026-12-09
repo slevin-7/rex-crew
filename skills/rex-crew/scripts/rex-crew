@@ -159,7 +159,7 @@ def oneline(text, n):
 
 SELF = os.environ.get("REX_BLOCK", "")
 LEDGER = os.path.expanduser(os.environ.get("REX_CREW_STATE", "~/.local/state/rex-crew/runs.json"))
-VERSION = "0.5.2-beta"
+VERSION = "0.5.3-beta"
 # While this file exists, every rex call is appended to it (`touch` turns it on, `rm` off): for bug reports.
 DEBUG_LOG = os.path.join(os.path.dirname(LEDGER), "debug.log")
 STOP = os.path.join(os.path.dirname(LEDGER), "stop")  # the emergency stop: while it exists nothing is typed, approved or started
@@ -252,7 +252,7 @@ def warn(msg):
     print(f"rex-crew: {msg}", file=sys.stderr)
 
 
-LAST_DIE = []  # the last message die() gave: watch records why it stopped, for whoever looks (the dashboard)
+LAST_DIE = []  # the last message die() gave: watch records why it stopped, for whoever looks (a status page)
 
 
 def die(msg, code=EXIT["error"]):
@@ -2505,7 +2505,7 @@ def watch_state_path(rex):
 
 def watch_state(rex, a, **fields):
     """watch-HASH.json next to the ledger: is a watch running for this host and session, since when, and why it ended.
-    Read by whoever wants to know (the dashboard); a stale beat or a dead pid means no watch runs."""
+    Read by whoever wants to know (a status page); a stale beat or a dead pid means no watch runs."""
     p = watch_state_path(rex)
     try:
         with open(p, encoding="utf-8") as f:

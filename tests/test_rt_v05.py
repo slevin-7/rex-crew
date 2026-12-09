@@ -279,23 +279,23 @@ class AddDir(Base):
         self.assertEqual(self.mod.add_dirs(r), ["/a", "/w/x/rel", "/b"])
 
     def test_trust_confirms_the_dialog_of_a_directory_the_call_added(self):
-        rex = FakeScreen(ADD_DIR.format(d="/Users/albert/code"))
-        r = self.run_of("--permission-mode", "auto", "--add-dir", "/Users/albert/code")
+        rex = FakeScreen(ADD_DIR.format(d="/home/dev/code"))
+        r = self.run_of("--permission-mode", "auto", "--add-dir", "/home/dev/code")
         with mock.patch.object(self.mod.time, "sleep"):
             self.assertTrue(self.mod.trust(rex, r))
         self.assertEqual(rex.keys, ["down", "enter"])
-        self.assertIn("added directory: /Users/albert/code", r["approved"])
+        self.assertIn("added directory: /home/dev/code", r["approved"])
 
     def test_a_directory_the_call_did_not_add_or_no_trust_goes_to_a_person(self):
-        for scr, r in ((ADD_DIR.format(d="/Users/albert/code2"), self.run_of("--add-dir", "/Users/albert/code")),
-                       (ADD_DIR.format(d="/Users/albert/code"), self.run_of("--add-dir", "/Users/albert/code", trust=False)),
-                       (ADD_DIR.format(d="/Users/albert/code"), self.run_of())):
+        for scr, r in ((ADD_DIR.format(d="/home/dev/code2"), self.run_of("--add-dir", "/home/dev/code")),
+                       (ADD_DIR.format(d="/home/dev/code"), self.run_of("--add-dir", "/home/dev/code", trust=False)),
+                       (ADD_DIR.format(d="/home/dev/code"), self.run_of())):
             rex = FakeScreen(scr)
             self.assertFalse(self.mod.trust(rex, r))
             self.assertEqual(rex.keys, [])
 
     def test_watch_reports_a_startup_dialog_at_once(self):
-        rex = FakeScreen(ADD_DIR.format(d="/Users/albert/code"))
+        rex = FakeScreen(ADD_DIR.format(d="/home/dev/code"))
         runs = [{"name": "w1", "block": "b1", "dir": "/w/x", "t0": 1000}]
         lines = [l for _, l in self.mod.watch_events(rex, runs, {}, 1030)]
         self.assertEqual(lines, ["worker w1 waits in a startup dialog: `rex-crew status b1`"])
