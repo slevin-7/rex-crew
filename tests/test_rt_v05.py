@@ -300,3 +300,47 @@ class AddDir(Base):
         lines = [l for _, l in self.mod.watch_events(rex, runs, {}, 1030)]
         self.assertEqual(lines, ["worker w1 waits in a startup dialog: `rex-crew status b1`"])
         self.assertEqual(self.mod.watch_events(FakeScreen("$ "), runs, {}, 1030), [])
+
+
+class WatchTo(Base):
+    def state(self):
+        rex = self.mod.Rex(None, "s1")
+        with open(self.mod.watch_state_path(rex)) as f:
+            return json.load(f)
+
+    def test_without_socket_it_says_to_use_to_and_records_why_it_stopped(self):
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_MESSAGING_SOCKET"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            code, out, err = self.cli("watch")
+        self.assertNotEqual(code, 0)
+        self.assertIn("--to BLOCK", err)
+        st = self.state()
+        self.assertTrue(st["ended"])
+        self.assertIn("messaging socket", st["reason"])
+
+    def test_to_types_the_news_into_the_orchestrators_pane(self):
+        d = self.workdir()
+        self.script("w1", rec("working"), rec("done"))
+        self.cli("start", "w1", d, self.task)
+        sent = []
+        with mock.patch.object(self.mod, "tell_block", lambda b, t: sent.append((b, t))), \
+             mock.patch.object(self.mod.time, "sleep"):
+            code, out, err = self.cli("watch", "--to", "block:01a2578d-283c-7da0-9034-843df299e039", "--interval", "1", "--timeout", "3")
+        self.assertTrue(sent, out + err)
+        self.assertEqual(sent[0][0], "block:01a2578d-283c-7da0-9034-843df299e039")
+        self.assertIn("worker w1", sent[0][1])
+        st = self.state()
+        self.assertEqual(st["target"], "block:01a2578d-283c-7da0-9034-843df299e039")
+        self.assertTrue(st["beat"] and st["ended"])
+
+    def test_a_second_watch_leaves_the_running_ones_state_alone(self):
+        rex = self.mod.Rex(None, "s1")
+        a = mock.Mock(interval=15)
+        self.mod.watch_state(rex, a, pid=os.getppid(), started=1, beat=1, ended=None, reason="")
+        self.mod.watch_state(rex, a, ended=2, code=2, reason="a watch for this session is already running")
+        self.assertEqual((self.state()["pid"], self.state()["ended"]), (os.getppid(), None))
+
+    def test_to_must_be_a_block_id(self):
+        code, out, err = self.cli("watch", "--to", "; rm -rf /")
+        self.assertNotEqual(code, 0)
+        self.assertIn("block id", err)

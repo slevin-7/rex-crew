@@ -113,6 +113,10 @@ message names the worker and the command to run next (`rex-crew collect NAME`, `
 own text. It reads only: it presses nothing and answers nothing, so a routine prompt still needs `collect --policy` or you.
 It finds your session through `CLAUDE_CODE_MESSAGING_SOCKET`, which Claude Code sets for its shell (`--socket PATH`
 otherwise); one watch per session at a time. When a message arrives, run the command it names.
+**Start it from your Claude Code shell, not with `systemd-run`, cron or another terminal:** it delivers through the messaging
+socket that only Claude Code's own shell has, and elsewhere it stops at once (exit 6). If it must run elsewhere (so it outlives
+a Rex restart, say), give it your pane: `watch --to "$REX_BLOCK"` types each message into that pane and submits it. watch keeps
+`watch-*.json` next to the ledger (running since, last look, why it stopped), so a dashboard can tell when none is running.
 `watch --continue-after-limit` sends a worker that stopped at the usage limit `continue` 90 s after the reset time it
 showed, once; a reset on another day stays yours.
 
@@ -355,7 +359,7 @@ exit 1, so read the lines above a worker's summary first.
 | `screen BLOCK [LINES]` | The visible end of a pane (no scrollback: long answers belong in the report file). |
 | `close BLOCK` | Close a worker's pane. `run` closes it itself unless `--keep`. |
 | `--no-commit` (on `start`/`run`) | You commit yourself: the worker is told not to, and its uncommitted changes do not make it `unclean`. |
-| `watch [--interval SECS] [--stay] [--continue-after-limit]` | In the background: a message into your Claude Code conversation whenever a worker finishes or waits (see above). |
+| `watch [--to BLOCK] [--interval SECS] [--stay] [--continue-after-limit]` | In the background: a message into your Claude Code conversation whenever a worker finishes or waits (see above). |
 | `roles [ROLE]` | The roles a worker can take, or one role's file. |
 | `review NAME [--role R[,R2...]] [--agent A] [--base REF] [--as NAME]` | A fresh read-only reviewer on a finished worker's branch, or one per role (see "Review before you merge"). |
 | `fix NAME [--role R] [--agent A] [--verify CMD] [--as NAME]` | A fixer in the worker's checkout on the failed reviews of its current tip; refused while a review still runs or when none failed. |
