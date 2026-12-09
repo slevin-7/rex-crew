@@ -27,7 +27,7 @@ report:
 ## What it does
 
 **Delegate and get a report back.** One call puts a task file on the host, starts the worker, waits on the
-worker's own Rex status, and returns its report (`STATUS`, `CHANGED`, `VERIFIED`, `COMMIT`, `OPEN`, `NEXT`), the
+worker's own Rex status, and returns its report (`STATUS`, `CHANGED`, `VERIFIED`, `COMMIT`, `OPEN`, `NEXT`, `LEARNED`), the
 last commit, whether the tree is dirty, and the exit status of your `--verify` command. "Done" is never taken on
 trust: a missing report, a failed verify or uncommitted files make the result `unclean` (with `--no-commit` the planner commits, and uncommitted files are expected).
 
@@ -179,6 +179,18 @@ The orchestrator's context is the expensive part: everything it reads stays ther
    should have been haiku, a reviewer that read the whole repository.
 5. **Cap runaway workers.** `--budget` stops a worker that loops before it costs an hour.
 6. **Review with the other agent.** `review NAME --agent codex --as NAME-cx` for a second opinion with no shared blind spots.
+7. **Set the effort per role.** `effort: low` for an explorer, `high` for reviews (`--effort` on the command line wins).
+8. **Fewer workers.** One for a fact, 2 to 4 for a comparison, more than 10 only for large work; `fanout --max-workers` caps it.
+9. **Keep the cache warm on long workers.** `--cache-ttl 1h` for a worker that pauses for minutes (cache writes cost more).
+
+## Gates: plan, verify, review
+
+- `--plan-first`: the worker shows its plan and waits; `collect` returns `needs you (plan)` with one `answer BLOCK N`
+  line per option. No policy approves a plan.
+- `--verify CMD`: a failed check goes back to the worker with its output, at most `--verify-rounds` times (default 2).
+- `run ... --review reviewer`: after a clean build, fresh reviewers; a fail gets the fixer and another review, at most 3 rounds.
+- `LEARNED:` in every report: lessons the worker proposes for its role; you decide what goes into the role file.
+- In a plan, `"after": ["a"]` hands a's report to the next worker as well as a's merged code.
 
 ## All commands
 
@@ -186,7 +198,7 @@ The orchestrator's context is the expensive part: everything it reads stays ther
 export REX_CREW_HOST=buildbox
 export REX_CREW_SESSION=$(rex-crew session my-task)     # creates the session on the host if missing
 
-rex-crew run NAME /abs/dir task.md [--role R] [--budget B] [--policy F] [--verify CMD] [--verify-timeout SEC] [--trust] [--keep] [--no-commit] [--preamble F] [--brief] [--agent claude|codex] [--codex-exec] [--codex-hooks skip|trust] [--subagent-model M] [--advisor M] [-- AGENT_ARGS]
+rex-crew run NAME /abs/dir task.md [--role R] [--budget B] [--policy F] [--verify CMD] [--verify-timeout SEC] [--trust] [--keep] [--no-commit] [--effort low..max] [--plan-first] [--verify-rounds N] [--cache-ttl 5m|1h] [--review ROLES] [--preamble F] [--brief] [--agent claude|codex] [--codex-exec] [--codex-hooks skip|trust] [--subagent-model M] [--advisor M] [-- AGENT_ARGS]
 
 # several at once: one checkout each, start all, collect
 A=$(rex-crew checkout api /abs/repo --copy .env.example)   # git worktree on branch crew/api

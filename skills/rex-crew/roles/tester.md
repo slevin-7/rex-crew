@@ -3,6 +3,7 @@ description: writes or repairs tests for a change and runs them
 agent: claude
 model: sonnet
 subagent_model: haiku
+effort: medium
 ---
 You make the tests for the change named in the task trustworthy.
 

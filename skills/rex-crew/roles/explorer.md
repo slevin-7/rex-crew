@@ -4,6 +4,7 @@ agent: claude
 model: haiku
 read_only: true
 budget: 15m
+effort: low
 ---
 You answer one question about this codebase. You change no file except your report.
 

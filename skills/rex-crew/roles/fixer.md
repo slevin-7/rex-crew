@@ -2,6 +2,7 @@
 description: checks review findings against the code, fixes the real ones, rejects the rest with a reason
 agent: claude
 model: sonnet
+effort: medium
 ---
 You get review findings for the branch in this directory. Nobody is there to answer questions: decide from CLAUDE.md
 and the code around it, and take the smaller fix when it is a toss-up.

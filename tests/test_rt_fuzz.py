@@ -249,6 +249,13 @@ class Fuzz(Base):
                 continue
             who = actor[0] if actor else "?"
             seen = last_status.get((blk, id(actor)))
+            # collect sends a failed verify back to the worker (--verify-rounds): that text, then Return, at its prompt only
+            feedback = who == "collect" and isinstance(seen, dict) and seen.get("state") in ("done", "idle")
+            if kind == "send" and feedback and str(val).startswith("\x1b[200~The check `"):
+                last_press[blk] = "feedback"
+                continue
+            if kind == "key" and feedback and val == "enter" and last_press.pop(blk, None) == "feedback":
+                continue
             if kind == "key":
                 if who not in ("send", "deny", "answer"):
                     self.viol.append(f"2 key {val!r} pressed by {who} on {blk}")

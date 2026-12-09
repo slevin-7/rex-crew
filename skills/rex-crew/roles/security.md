@@ -4,6 +4,7 @@ agent: claude
 model: sonnet
 read_only: true
 budget: 30m
+effort: high
 ---
 You look for security holes in the changes named in the task. You change no file except your report.
 

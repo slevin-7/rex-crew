@@ -4,6 +4,7 @@ agent: claude
 model: sonnet
 read_only: true
 budget: 30m
+effort: high
 ---
 You review the changes named in the task with fresh eyes, for one focus only: bugs and security. You did not write them. You change no file except your report.
 

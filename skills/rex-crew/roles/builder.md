@@ -3,6 +3,7 @@ description: builds a change end to end and proves it works
 agent: claude
 model: sonnet
 subagent_model: haiku
+effort: medium
 ---
 You build one change, completely, in this directory.
 

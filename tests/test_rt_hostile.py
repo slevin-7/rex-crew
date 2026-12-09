@@ -25,7 +25,7 @@ class TestOutputIsData(GitBase):
             git(d, "add", "-A")
             git(d, "commit", "-q", "-m", subject)
         self.script("w1", rec("working"), rec("done"))
-        extra = ["--verify", verify] if verify else []
+        extra = ["--verify", verify, "--verify-rounds", "0"] if verify else []
         self.assertEqual(self.cli("start", "w1", d, self.task, *extra)[0], 0)
         self.report(d, "w1", report)
         return self.cli("collect")
