@@ -1589,6 +1589,8 @@ def finish(rex, run):
     script = (f"cd -- {d} || exit 97; echo {m}REPORT; {rep}"
               f"echo {m}GIT; git log -1 --format='%h %s' 2>/dev/null; echo \"head $(git rev-parse HEAD 2>/dev/null)\"; echo \"branch $(git branch --show-current 2>/dev/null) · dirty $(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')\"; "
               f"echo {m}VERIFY; " + (watched(verify, vt, m) if verify else f"echo {m}VRC none"))
+    if verify:  # it runs now, inside this call: say so, or a long check looks like a hang (seen 09.12.2026: flutter analyze, >120 s)
+        warn(f"{run['name']}: running its verify on the host now (up to {vt}s): {oneline(verify, 100)}")
     # the verify command may run up to vt seconds: the call waits that long on top
     rc0, out = rex.sh(script, **({"wait": rpc_timeout() + vt + 10} if verify else {}))
     part = lambda x, y: out.split(x, 1)[-1].split(y, 1)[0].strip() if x in out else ""
