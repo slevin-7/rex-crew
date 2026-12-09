@@ -159,7 +159,7 @@ def oneline(text, n):
 
 SELF = os.environ.get("REX_BLOCK", "")
 LEDGER = os.path.expanduser(os.environ.get("REX_CREW_STATE", "~/.local/state/rex-crew/runs.json"))
-VERSION = "0.5.1-beta"
+VERSION = "0.5.2-beta"
 # While this file exists, every rex call is appended to it (`touch` turns it on, `rm` off): for bug reports.
 DEBUG_LOG = os.path.join(os.path.dirname(LEDGER), "debug.log")
 STOP = os.path.join(os.path.dirname(LEDGER), "stop")  # the emergency stop: while it exists nothing is typed, approved or started
