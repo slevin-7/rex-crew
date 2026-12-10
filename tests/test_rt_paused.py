@@ -71,8 +71,9 @@ class TestPaused(Base):
         self.script("w2", rec("working", msg=msg))
         self.cli("start", "w2", self.workdir("w2"), self.task)
         code, out, err = self.cli("send", self.block_of("w2"), "hello")
-        self.assertEqual(code, 6, out + err)
-        self.assertIn("not at its prompt", err)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("queued", out)  # really working: it waits for the next prompt
+        self.assertFalse([x for x in self.sent() if x["block"] == self.block_of("w2") and x["kind"] == "text"])
 
 
 if __name__ == "__main__":

@@ -152,7 +152,7 @@ class TestDocumentedOutput(Base):
         shown = [l for l in re.search(r"```text\n(== .*?)```", SKILL, re.S).group(1).splitlines()]
         patterns = {
             "== ": r"^== w1   state: done   \d+s$",
-            "git: ": r"^git: [0-9a-f]+ .* · branch main · dirty \d+$",
+            "git: ": r"^git: [0-9a-f]+ .* · branch main · dirty \d+ · untracked \d+$",
             "verify: ": r"^verify: exit 0$",
             "report:": r"^report:$",
         }
@@ -167,7 +167,7 @@ class TestDocumentedOutput(Base):
         self.assertTrue(any(l.startswith("auto-approved (") for l in shown))
         # README shows the same example
         readme_git = [l for l in README.splitlines() if l.startswith("git: ")][0]
-        self.assertEqual(readme_git.count(" · "), 2, readme_git)
+        self.assertEqual(readme_git.count(" · "), 3, readme_git)
 
 
 class TestPolicyFileErrors(Base):
@@ -253,7 +253,8 @@ class TestErrorsSayWhatNext(Base):
         self.script("w1", rec("working"))
         self.cli("start", "w1", d, self.task)
         b = self.block_of("w1")
-        for args in (("send", b, "x"), ("approve", b), ("deny", b), ("answer", b, "1")):
+        self.assertRegex(self.cli("send", b, "x")[1], r"rex-crew (collect|watch|screen)")  # queued
+        for args in (("approve", b), ("deny", b), ("answer", b, "1")):
             self.assertRegex(self.err(*args), r"rex-crew (status|collect|screen|approve|deny|answer)", args)
         blocked = rec("blocked", "permission", "approve Bash: ls")
         self.script("w2", rec("working"), blocked)

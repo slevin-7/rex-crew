@@ -229,13 +229,13 @@ class TestStartAndSend(Base):
         code, _, err = self.cli("start", "Bad Name", self.workdir(), self.task)
         self.assertEqual(code, 6)
 
-    def test_send_refused_while_working(self):
+    def test_send_queued_while_working(self):
         d = self.workdir()
         self.script("w1", rec("working"))
         self.cli("start", "w1", d, self.task)
-        code, _, err = self.cli("send", self.block_of("w1"), "please", "continue")
-        self.assertEqual(code, 6)
-        self.assertIn("working", err)
+        code, out, err = self.cli("send", self.block_of("w1"), "please", "continue")
+        self.assertEqual(code, 0, err)
+        self.assertIn("queued", out)
         self.assertEqual(self.sent(), [])
 
     def test_send_when_idle_types_then_presses_enter(self):

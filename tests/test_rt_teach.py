@@ -39,9 +39,9 @@ class TestSilentWorker(GitBase):
         self.script("w1", rec("working"))
         self.assertEqual(self.cli("start", "w1", d, self.task)[0], 0)
         code, out, err = self.cli("send", self.block_of("w1"), "y")
-        self.assertEqual(code, 6, out + err)
-        self.assertIn("screen", err)
-        self.assertIn("close", err)
+        self.assertEqual(code, 0, out + err)  # queued, not typed: a dialog could take its Return
+        self.assertIn("screen", out)
+        self.assertIn("close", out)
         self.assertEqual(self.sent(), [])
 
 

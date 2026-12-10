@@ -14,7 +14,7 @@ rex-crew -S buildbox -s "$SESSION" run fix-retry /Users/me/code/app task.md \
 ```text
 == fix-retry   state: done   184s
 auto-approved (3): Bash: git status | Bash: npm test | Bash: git commit -m ...
-git: 4be2c1a retry: back off on 429 · branch main · dirty 0
+git: 4be2c1a retry: back off on 429 · branch main · dirty 0 · untracked 0
 tokens: 41k fresh · claude-sonnet-5-5 39k in + 610k cached, 2k out · subagents claude-haiku-5-5 6k in + 40k cached, 1k out
 verify: exit 0
 report:
@@ -211,7 +211,7 @@ rex-crew fanout plan.json [--preamble F]
 rex-crew integrate /abs/repo api docs --verify 'npm test' [--verify-timeout SEC] [--require-review]
 rex-crew review api [--role security] [--agent codex] [--base REF] [--as NAME]   # a fresh read-only reviewer on a finished worker's branch
 rex-crew review api --role quality,testing,critical   # one focused reviewer per role, side by side (named api-quality, ...)
-rex-crew fix api [--verify CMD] [--agent A]           # a fixer on the failed reviews of api's current tip; then review again
+rex-crew fix api [--verify CMD] [--extra TEXT|FILE]   # a fixer on the failed reviews of api's current tip; then review again
 rex-crew --float run NAME /abs/dir task.md            # the worker opens as a minimized floating pane in your tab (or REX_CREW_FLOAT=1)
 rex-crew roles [ROLE]
 
@@ -219,7 +219,7 @@ rex-crew approve BLOCK --match RE    # one-time Yes to the open prompt
 rex-crew deny BLOCK
 rex-crew answer BLOCK 2              # answer a worker's own question: option number or free text
 rex-crew answer BLOCK --text 2024    # free text that is only digits (plain digits press that option number)
-rex-crew send BLOCK "text"           # refused unless the worker is at its prompt (or resting) and nobody is typing there
+rex-crew send BLOCK "text"           # at its prompt: typed now; working: queued for its next prompt (collect or watch types it)
 rex-crew sh 'git -C /abs/repo log --oneline -3'   # any shell command on the host
 rex-crew runs                        # ledger of started workers, kept on disk across conversations; works without a session:
                                      # then it lists every session, with columns state name started host dir block session age
@@ -228,6 +228,7 @@ rex-crew runs                        # ledger of started workers, kept on disk a
 # within REX_CREW_TIMEOUT seconds (default 120) stops with an error naming the host, and a `start` that failed half way closes its pane; a state path that cannot be written stops `start` before any pane opens.
 rex-crew status [BLOCK] [--full]    # every reporting pane: state and open question; BLOCK or --full print the whole prompt; blocked: how long it waits
 rex-crew watch [--stay] [--continue-after-limit] # in the background from Claude Code: a message into its conversation whenever a worker finishes or waits
+rex-crew watch --log '~/logs/*.log' --match 'failed|merged'   # ... and new matching lines of these files
 rex-crew collect --waiting-after 120 --stalled-after 600   # LONG WAIT line for a prompt open that long; names a worker whose screen did not change (also on run)
 rex-crew strays [--adopt | --close]  # panes no ledger entry knows (a start killed half way): list; adopt or close those a recent start claimed
 ```

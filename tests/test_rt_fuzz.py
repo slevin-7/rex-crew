@@ -251,7 +251,8 @@ class Fuzz(Base):
             seen = last_status.get((blk, id(actor)))
             # collect sends a failed verify back to the worker (--verify-rounds): that text, then Return, at its prompt only
             feedback = who == "collect" and isinstance(seen, dict) and seen.get("state") in ("done", "idle")
-            if kind == "send" and feedback and re.match(r"(\x1b\[200~)?(The check `|You ended your turn without writing )", str(val)):
+            # ... and a message `send` queued while the worker worked (the fuzzer's send text), likewise at its prompt only
+            if kind == "send" and feedback and re.match(r"(\x1b\[200~)?(The check `|You ended your turn without writing |hello there$)", str(val)):
                 last_press[blk] = "feedback"
                 continue
             if kind == "key" and feedback and val == "enter" and last_press.pop(blk, None) == "feedback":

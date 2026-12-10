@@ -179,12 +179,13 @@ class TestFinish(HostBase):
         repo = self.workdir("repo")
         subprocess.run(["git", "init", "-q", repo], check=True, env=env)
         open(f"{repo}/f", "w").write("x")
+        subprocess.run(["git", "-C", repo, "add", "f"], check=True, env=env)
         self.script("w2", rec("working"), rec("done"))
         self.cli("start", "w2", repo, self.task)
         self.report(repo, "w2")
         code, out, _ = self.cli("collect", "w2")
         self.assertIn("ATTENTION: uncommitted changes", out)
-        self.assertIn("dirty 1", out)  # .rex-crew/ is kept out of git: only f is dirty
+        self.assertIn("dirty 1 · untracked 0", out)  # .rex-crew/ is kept out of git: only f is dirty
 
     def test_no_commit_tells_the_worker_and_takes_uncommitted_changes_as_clean(self):
         env = {**os.environ, **GIT_ENV}
@@ -199,7 +200,7 @@ class TestFinish(HostBase):
         code, out, err = self.cli("collect", "w1")
         self.assertEqual(code, 0, out + err)
         self.assertNotIn("uncommitted changes", out)
-        self.assertIn("dirty 1", out)  # the git state is still shown
+        self.assertIn("dirty 0 · untracked 1", out)  # the git state is still shown
 
 
 class TestCheckout(HostBase):
