@@ -113,5 +113,38 @@ class TrackedDirty(Base):
         self.assertIn("untracked 1", out)  # still shown: a new file the worker forgot to commit is not lost from sight
 
 
+class Unwatched(Base):
+    """11.12.2026: a watch without -S saw 0 workers while the orchestrator's workers ran on another host."""
+    def other_session_worker(self):
+        self.script("w1", rec("working"))
+        self.assertEqual(self.cli("-s", "agents", "start", "w1", self.workdir(), self.task)[0], 0)
+
+    def test_start_says_when_no_watch_follows_its_session(self):
+        self.script("w1", rec("working"))
+        code, out, err = self.cli("-s", "agents", "start", "w1", self.workdir(), self.task)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("no watch follows this host and session", out)
+        self.assertIn("-s agents watch", out)
+
+    def test_watch_tells_about_open_workers_it_does_not_follow(self):
+        self.other_session_worker()
+        told = []
+        with mock.patch.object(self.mod, "tell_block", lambda b, t: told.append(t)):
+            code, out, err = self.cli("watch", "--to", "block:01a2578d", "--interval", "1", "--timeout", "3")
+        news = [t for t in told if "NOT watched" in t]
+        self.assertEqual(len(news), 1, told)  # once, not on every look
+        self.assertIn("1 open worker(s) in `rex-crew -s agents` are NOT watched", news[0])
+
+    def test_no_warning_when_a_watch_follows_that_session(self):
+        self.other_session_worker()
+        import fcntl
+        lock = open(self.mod.watch_lock_path("", "agents"), "a")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self.assertEqual(self.mod.unwatched(self.mod.Rex(None, "s1")), [])
+        lock.close()
+        self.assertEqual(self.mod.unwatched(self.mod.Rex(None, "s1")), [("-s agents", 1)])
+
+
 if __name__ == "__main__":
     unittest.main()

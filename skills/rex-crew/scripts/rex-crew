@@ -2131,6 +2131,11 @@ def collect(rex, policy, timeout, only=None, rid=None, brief=False, as_json=Fals
 def cmd_start(rex, a):
     run = start(rex, a, a.agent_args)
     print(f"started {run['name']}   block: {run['block']}   dir: {run['dir']}" + (f"   agent: {run['agent']}" if run["agent"] != "claude" else ""))
+    if not watch_running(rex.host, rex.session):
+        q = shlex.quote
+        flags = (f"-S {q(rex.host)} " if rex.host else "") + f"-s {q(rex.session)}"
+        print(f"note: no watch follows this host and session, so nothing tells you when {run['name']} finishes: "
+              f"`rex-crew {flags} watch` in the background (or wait with `collect`)")
 
 
 def set_thresholds(a):
@@ -2603,6 +2608,34 @@ def log_news(globs, rx, pos, first):
     return out
 
 
+def watch_lock_path(host, session):
+    return os.path.join(os.path.dirname(LEDGER), "watch-" + hashlib.md5(f"{host or ''}\0{session}".encode()).hexdigest()[:12] + ".lock")
+
+
+def watch_running(host, session):
+    """Is a watch for this host and session running on this machine? (it holds its lock file)"""
+    try:
+        with open(watch_lock_path(host, session), "a") as f:
+            if fcntl:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return False
+    except OSError:
+        return True
+
+
+def unwatched(rex):
+    """Open workers of this ledger on other hosts or sessions that no watch follows, as (flags, count), e.g. ("-S mac2 -s agents", 2)."""
+    q, n = shlex.quote, {}
+    for r in ledger_load():
+        key = (r["host"], r["session"])
+        # shortcut: entries older than a day count as stale (a ledger keeps open entries whose panes are long gone);
+        # asking every other host whether each pane is alive would be exact, at a host call per entry and look
+        fresh = time.time() - (r.get("t0") if isinstance(r.get("t0"), (int, float)) else 0) < 86400
+        if r["state"] in LIVE and fresh and key != (rex.host or "", rex.session):
+            n[key] = n.get(key, 0) + 1
+    return [((f"-S {q(h)} " if h else "") + f"-s {q(ss)}", c) for (h, ss), c in sorted(n.items()) if not watch_running(h, ss)]
+
+
 def watch_state_path(rex):
     return os.path.join(os.path.dirname(LEDGER), "watch-" + hashlib.md5(f"{rex.host or ''}\0{rex.session}".encode()).hexdigest()[:12] + ".json")
 
@@ -2720,7 +2753,7 @@ def watch_loop(rex, a):
         print("no open workers in this session: nothing to watch")
         return
     # one watch per host and session: two would tell the orchestrator everything twice
-    lock_path = os.path.join(os.path.dirname(LEDGER), "watch-" + hashlib.md5(f"{rex.host or ''}\0{rex.session}".encode()).hexdigest()[:12] + ".lock")
+    lock_path = watch_lock_path(rex.host, rex.session)
     try:
         os.makedirs(os.path.dirname(lock_path), exist_ok=True)
         lock = open(lock_path, "a")
@@ -2733,7 +2766,7 @@ def watch_loop(rex, a):
             die("a watch for this session is already running", USAGE)
     memo, told, first, end = {}, set(), {}, (time.time() + a.timeout) if a.timeout else float("inf")
     a.tell = (lambda text: tell_block(a.to, text)) if a.to else (lambda text: notify(sock, text))
-    pos, looked = {}, False
+    pos, looked, missed = {}, False, None
     print(f"watching {len(mine(rex))} worker(s); messages go to {a.to or sock}", flush=True)
     while True:
         runs, now = mine(rex), time.time()
@@ -2752,6 +2785,12 @@ def watch_loop(rex, a):
                 continue
             told.add(key)
             lines.append(line)
+        # 11.12.2026: a watch without -S saw 0 workers while the orchestrator's workers ran on another host, in silence
+        other = unwatched(rex)
+        if other != missed:
+            missed = other
+            lines += [f"{c} open worker(s) in `rex-crew {f}` are NOT watched by this watch (it follows only its own host and "
+                      f"session): start a second one, `rex-crew {f} watch` in the background" for f, c in other]
         if a.log:
             lines += log_news(a.log, rx, pos, not looked)
             looked = True

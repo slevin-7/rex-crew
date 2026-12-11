@@ -128,6 +128,10 @@ showed, once; a reset on another day stays yours.
 started with `systemd-run`): new lines matching REGEX come in the same messages, at most the last three per file and look,
 prefixed `log FILE:`. Files there at the start are read from their end, files that appear later from their start. With
 `--log`, watch keeps running even with `--until-idle`.
+**One watch follows one host and session:** the ones of its own `-S`/`-s`. Workers you started with `rex-crew -S mac2 -s agents
+start` need `rex-crew -S mac2 -s agents watch`. A watch tells you (once per change) about open workers of other hosts or
+sessions that no watch follows, with the command to start one; `start` prints a note when no watch follows its host and
+session. Entries older than a day are not counted for that warning.
 **watch never stops in silence:** however it ends (`--timeout`, `--until-idle`, an error, SIGTERM or SIGHUP), it sends one last
 message, "watch has STOPPED (why)". From then on nothing tells you about your workers: start it again, or poll
 `rex-crew status`. Only SIGKILL or a crash of the machine ends it without that message (its `watch-*.json` then has no end).
