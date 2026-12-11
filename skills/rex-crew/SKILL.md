@@ -108,7 +108,7 @@ before the report protocol; a missing or empty file exits 6 before anything star
 after the workers, and go on with the user:
 
 ```sh
-"$here/rex-crew" watch          # background job; ends by itself when no worker of this session is open any more (--stay: keeps running until --timeout)
+"$here/rex-crew" watch          # background job; runs until stopped (--timeout SECS, --until-idle: when no worker is open), and says so when it stops
 ```
 
 It sends one message into your own conversation per change: a worker finished its turn, waits for a permission prompt or a
@@ -127,7 +127,10 @@ showed, once; a reset on another day stays yours.
 `watch --log GLOB --match REGEX` also watches files on the machine watch runs on (repeat `--log`; e.g. the logs of jobs you
 started with `systemd-run`): new lines matching REGEX come in the same messages, at most the last three per file and look,
 prefixed `log FILE:`. Files there at the start are read from their end, files that appear later from their start. With
-`--log`, watch runs until `--timeout` even when no worker is open.
+`--log`, watch keeps running even with `--until-idle`.
+**watch never stops in silence:** however it ends (`--timeout`, `--until-idle`, an error, SIGTERM or SIGHUP), it sends one last
+message, "watch has STOPPED (why)". From then on nothing tells you about your workers: start it again, or poll
+`rex-crew status`. Only SIGKILL or a crash of the machine ends it without that message (its `watch-*.json` then has no end).
 
 ### Fan out from one plan, integrate afterwards
 
@@ -373,7 +376,7 @@ exit 1, so read the lines above a worker's summary first.
 | `screen BLOCK [LINES]` | The visible end of a pane (no scrollback: long answers belong in the report file). |
 | `close BLOCK` | Close a worker's pane. `run` closes it itself unless `--keep`. |
 | `--no-commit` (on `start`/`run`) | You commit yourself: the worker is told not to, and its uncommitted changes do not make it `unclean`. |
-| `watch [--to BLOCK] [--interval SECS] [--stay] [--continue-after-limit] [--log GLOB --match REGEX]` | In the background: a message into your Claude Code conversation whenever a worker finishes or waits (see above). |
+| `watch [--to BLOCK] [--interval SECS] [--timeout SECS] [--until-idle] [--continue-after-limit] [--log GLOB --match REGEX]` | In the background: a message into your Claude Code conversation whenever a worker finishes or waits, and one when watch itself stops (see above). |
 | `roles [ROLE]` | The roles a worker can take, or one role's file. |
 | `review NAME [--role R[,R2...]] [--agent A] [--base REF] [--as NAME]` | A fresh read-only reviewer on a finished worker's branch, or one per role (see "Review before you merge"). |
 | `fix NAME [--role R] [--agent A] [--verify CMD] [--as NAME] [--extra TEXT\|FILE]` | A fixer in the worker's checkout on the failed reviews of its current tip; refused while a review still runs or when none failed. |

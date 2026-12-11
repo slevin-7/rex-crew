@@ -227,7 +227,7 @@ rex-crew runs                        # ledger of started workers, kept on disk a
 # runs.json.corrupt-<time>, never overwritten (the newest 5 are kept, older ones are removed); a rex call that gets no answer
 # within REX_CREW_TIMEOUT seconds (default 120) stops with an error naming the host, and a `start` that failed half way closes its pane; a state path that cannot be written stops `start` before any pane opens.
 rex-crew status [BLOCK] [--full]    # every reporting pane: state and open question; BLOCK or --full print the whole prompt; blocked: how long it waits
-rex-crew watch [--stay] [--continue-after-limit] # in the background from Claude Code: a message into its conversation whenever a worker finishes or waits
+rex-crew watch [--until-idle] [--continue-after-limit] # in the background from Claude Code: a message into its conversation whenever a worker finishes or waits, and when watch stops
 rex-crew watch --log '~/logs/*.log' --match 'failed|merged'   # ... and new matching lines of these files
 rex-crew collect --waiting-after 120 --stalled-after 600   # LONG WAIT line for a prompt open that long; names a worker whose screen did not change (also on run)
 rex-crew strays [--adopt | --close]  # panes no ledger entry knows (a start killed half way): list; adopt or close those a recent start claimed
