@@ -27,8 +27,14 @@ OPEN: anything unfinished, risky, or decided on your own
 NEXT: one suggestion for a follow-up
 LEARNED: a lesson a later worker in this role should know (one line each), or "none"
 
+STATUS done means you finished, even when checks found problems (list them in OPEN); failed means you could not do the
+work at all (no access, a broken tool); blocked means only the user can decide (ask as below).
+
 Rules: do not rename the Rex session, do not push, run one shell command per call.
-If only the user can decide something, ask and wait instead of guessing.
+If only the user can decide something, do not guess and do not ask in a dialog: write the question, and the choices one
+per line, to `{ask}`, then end your turn. The answer comes as your next message.
+While you work, you may keep one line of progress in `{note}` (overwrite it each time, e.g. "tests run, 3 of 5 green").
+It shows in `rex-crew status`; nobody is woken by it.
 Plain read commands such as `git status`, `git log`, `git diff`, `git show`, `grep -n PATTERN FILE`, `sed -n A,Bp FILE`, `ls` and `cat`
 usually pass without waiting. Wrapped in `sh -c '...'`, with `<( )`, `$( )` or backticks, behind an env prefix
 (`VAR=x cmd`) or with a redirect other than `2>&1`, even a harmless read waits for a human: write it plainly instead.
@@ -164,6 +170,8 @@ VERSION = "0.6.2-beta"
 DEBUG_LOG = os.path.join(os.path.dirname(LEDGER), "debug.log")
 STOP = os.path.join(os.path.dirname(LEDGER), "stop")  # the emergency stop: while it exists nothing is typed, approved or started
 REPORT_MAX = 100000  # bytes of the worker's report that are read back
+ASK_MAX = 4000  # bytes of a worker's question file that are read back
+NOTE_MAX = 200  # bytes of a worker's progress note shown in status
 WAIT_AFTER = 120  # seconds a prompt may be open before collect says LONG WAIT (--waiting-after)
 STALL_AFTER = 600  # seconds a working worker's screen may stay the same before collect names it (--stalled-after)
 
@@ -1495,7 +1503,8 @@ def start(rex, a, agent_args):
 def launch(rex, a, agent_args, task, claim):
     agent = claim["agent"]
     exec_mode = agent == "codex" and bool(getattr(a, "codex_exec", False))
-    task += (REPORT_PROTOCOL_EXEC if exec_mode else REPORT_PROTOCOL).format(report=f".rex-crew/report-{a.name}.md").encode()
+    task += (REPORT_PROTOCOL_EXEC if exec_mode else REPORT_PROTOCOL).format(report=f".rex-crew/report-{a.name}.md", ask=f".rex-crew/ask-{a.name}.md",
+                                                                       note=f".rex-crew/note-{a.name}").encode()
     if claim.get("plan_first"):
         task += PLAN_FIRST.encode()
     if claim.get("advisor") and agent == "claude":  # offered as a deferred tool, it went unused in every run we checked (09.12.2026)
@@ -1511,7 +1520,7 @@ def launch(rex, a, agent_args, task, claim):
         # a directory a worker used before may hold planted symlinks: never write through them
         pre = (have_agent(agent) + "if [ -L .rex-crew ]; then echo '@@LINK .rex-crew is a symlink'; exit 1; fi; "
                + (f"( export PATH=\"{HOST_PATH}:$PATH\"; codex login status ) >/dev/null 2>&1 || {{ echo @@NOLOGIN; exit 1; }}; " if agent == "codex" else "")
-               + f"mkdir -p .rex-crew && rm -f .rex-crew/report-{a.name}.md .rex-crew/exit-{a.name} .rex-crew/task-{a.name}.b64 .rex-crew/task-{a.name}.md && "
+               + f"mkdir -p .rex-crew && rm -f .rex-crew/report-{a.name}.md .rex-crew/ask-{a.name}.md .rex-crew/note-{a.name} .rex-crew/exit-{a.name} .rex-crew/task-{a.name}.b64 .rex-crew/task-{a.name}.md && "
                "x=$(git rev-parse --git-common-dir 2>/dev/null) && { grep -qx '.rex-crew/' \"$x/info/exclude\" 2>/dev/null || [ -L \"$x/info/exclude\" ] || echo '.rex-crew/' >> \"$x/info/exclude\"; }; ") if i == 0 else ""
         post = f" && base64 -d < .rex-crew/task-{a.name}.b64 > .rex-crew/task-{a.name}.md && rm .rex-crew/task-{a.name}.b64" if i + step >= len(b64) else ""
         head = "echo \"@@HEAD $(git rev-parse HEAD 2>/dev/null) $(git status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')\"; " if i == 0 else ""
@@ -1620,7 +1629,9 @@ def finish(rex, run):
     f = f".rex-crew/report-{run['name']}.md"
     # A worker controls the report path: never follow a symlink out of the directory, never ship more than REPORT_MAX bytes.
     rep = (f"if [ -L .rex-crew ] || [ -L {f} ]; then printf @LINK@; elif [ -f {f} ]; then head -c {REPORT_MAX + 1} {f} | base64 | tr -d '\\n'; fi; echo; ")
-    script = (f"cd -- {d} || exit 97; echo {m}REPORT; {rep}"
+    fa = ask_path(run)
+    ask = f"if [ ! -L .rex-crew ] && [ ! -L {fa} ] && [ -f {fa} ]; then head -c {ASK_MAX} {fa} | base64 | tr -d '\\n'; fi; echo; "
+    script = (f"cd -- {d} || exit 97; echo {m}ASK; {ask}echo {m}REPORT; {rep}"
               f"echo {m}GIT; git log -1 --format='%h %s' 2>/dev/null; echo \"head $(git rev-parse HEAD 2>/dev/null)\"; echo \"branch $(git branch --show-current 2>/dev/null) · dirty $(git status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ') · untracked $(git ls-files --others --exclude-standard 2>/dev/null | wc -l | tr -d ' ')\"; "
               f"echo {m}VERIFY; " + (watched(verify, vt, m) if verify else f"echo {m}VRC none"))
     if verify:  # it runs now, inside this call: say so, or a long check looks like a hang (seen 09.12.2026: flutter analyze, >120 s)
@@ -1639,6 +1650,10 @@ def finish(rex, run):
         body = body[:REPORT_MAX]
         notes.append(f"the report is longer than {REPORT_MAX} bytes: cut")
     report = clean(body.decode("utf-8", "replace")).strip()
+    try:
+        asked = clean(base64.b64decode(re.sub(r"\s", "", part(m + "ASK", m + "REPORT"))).decode("utf-8", "replace")).strip()
+    except ValueError:
+        asked = ""
     if rc0 == 97:
         notes.append("the directory is gone on the host: nothing could be read")
     elif m + "REPORT" not in out or m + "VRC" not in out:
@@ -1653,8 +1668,11 @@ def finish(rex, run):
     # The template line `STATUS: done | blocked | failed` is not an answer, and neither is a missing line.
     said = [w.lower() for w, rest in re.findall(r"^STATUS:\s*[*`_]*(\w+)[*`_]*(.*)$", report, re.M) if "|" not in rest]
     said = [w for w in said if w in ("done", "blocked", "failed")]
+    if asked:  # its question file: it waits for an answer, so no report yet is expected
+        res["question"] = asked
     res["attention"] = notes + [x for x in (
-        None if report or notes else "the worker wrote no report file",
+        None if not asked else f"the worker asks a question (below) and waits: answer with `rex-crew send {run['name']} TEXT`, then collect again",
+        None if report or notes or asked else "the worker wrote no report file",
         None if not report or said else "the report has no STATUS line (done, blocked or failed); do not read it as clean",
         None if all(w == "done" for w in said) else f"the worker reports STATUS {next(w for w in said if w != 'done')}",
         None if res["verify_rc"] in ("0", "none") else (f"verify did not finish within {vt}s and was killed" if res["verify_rc"] == "timeout"
@@ -1939,7 +1957,7 @@ def nudge(rex, r, text, note):
 
 def report_again(rex, r, res, scr):
     """A worker that ended its turn without a report, not at a limit and not asking anything, is reminded once."""
-    if res.get("report") or r.get("report_nudged") or not r.get("verify_rounds", 2) or r.get("codex_exec") or r.get("over") or paused(scr) or asks(scr):
+    if res.get("report") or res.get("question") or r.get("report_nudged") or not r.get("verify_rounds", 2) or r.get("codex_exec") or r.get("over") or paused(scr) or asks(scr):
         return False
     r["report_nudged"] = True
     return nudge(rex, r, f"You ended your turn without writing .rex-crew/report-{r['name']}.md. If you are finished, write it now in "
@@ -2054,7 +2072,7 @@ def collect(rex, policy, timeout, only=None, rid=None, brief=False, as_json=Fals
                 if p and p[0] == "limit":
                     res["attention"].append(f"the worker stopped at the usage limit ({p[1]}): after the reset, "
                                             f"`rex-crew send {r['name']} continue`, then collect again")
-                elif q:
+                elif q and not res.get("question"):
                     res["question"] = q
                     res["attention"].append(f"no report, and the worker's last words end with a question (below): it may wait for you. "
                                             f"Answer with `rex-crew send {r['name']} TEXT`, then collect again")
@@ -2313,11 +2331,47 @@ def deliver_queued(rex, run):
         if rec.get("state") not in ("done", "idle"):  # it moved on since the caller looked: not at its prompt now
             die(f"the worker is {rec.get('state') or 'not reporting'} again", EXIT["blocked"])
         send_now(rex, run["block"], text, rec)
+        clear_ask(rex, run)
         return True, ""
     except SystemExit:
         with ledger_lock():
             queue_write(run, q + queue_read(run))
         return False, LAST_DIE[0] if LAST_DIE else "not typed"
+
+
+def ask_path(run):
+    return f".rex-crew/ask-{run['name']}.md"
+
+
+def clear_ask(rex, run):
+    """A message to the worker answers its question file: remove it, or the next collect shows the old question again."""
+    if run and run.get("dir"):
+        try:
+            rex.sh(f"cd -- {shlex.quote(run['dir'])} && rm -f {ask_path(run)}")
+        except SystemExit:
+            warn(f"{run['name']}: its answered question file could not be removed; the next collect may show it again")
+
+
+def notes_of(rex, runs):
+    """Each worker's one-line progress note, {name: text}, in one host call; {} if the host does not answer."""
+    script = "".join(f"echo @@N {r['name']} $( (cd -- {shlex.quote(r['dir'])} && [ ! -L .rex-crew ] && [ ! -L .rex-crew/note-{r['name']} ] "
+                     f"&& head -c {NOTE_MAX} .rex-crew/note-{r['name']} 2>/dev/null) | base64 | tr -d '\\n'); "
+                     for r in runs if r.get("dir"))
+    if not script:
+        return {}
+    try:
+        _, out = rex.sh(script)
+    except SystemExit:
+        return {}
+    got = {}
+    for name, b in re.findall(r"^@@N (\S+) ?(\S*)$", out, re.M):
+        try:
+            t = oneline(clean(base64.b64decode(b).decode("utf-8", "replace")), NOTE_MAX)
+        except ValueError:
+            continue
+        if t:
+            got[name] = t
+    return got
 
 
 def send_now(rex, block, text, rec):
@@ -2376,6 +2430,7 @@ def cmd_send(rex, a):
             f"Wait with `rex-crew collect`; if it is blocked, use approve, deny or answer; see `rex-crew status`. "
             f"Quiet for minutes? Read `rex-crew screen BLOCK`: a worker waiting on a person is `close`d and started again with a narrower task", USAGE)
     send_now(rex, a.block, text, rec)
+    clear_ask(rex, run)
     # a new turn: collect should wait for it again
     update_runs(rex, a.block, ("open", "blocked", "timeout", "done", "unclean"), state="open", t0=time.time(), seen=False, wait_since=None, wait=None)
 
@@ -2548,7 +2603,11 @@ def watch_events(rex, runs, memo, now):
                     if ok:
                         update_runs(rex, b, LIVE, state="open", t0=time.time(), seen=False, wait_since=None, wait=None)
                         continue
+                if not p and "ask" not in m:  # once per turn: each look on the host opens a throwaway tab
+                    _, o = rex.sh(f"cd -- {shlex.quote(r['dir'])} || exit 97; f={ask_path(r)}; [ -f \"$f\" ] && [ ! -L \"$f\" ] && echo @@ASK; echo @@OK")
+                    m["ask"] = "@@ASK" in o
                 ends = (f" at the usage limit ({p[1]})" if p else
+                        " and asks you a question (it waits for your answer)" if m.get("ask") else
                         f" and a message queued with `send` was not typed ({oneline(why, 100)})" if queue_read(r) else
                         " and its last words end with a question (it may wait for you)" if asks(scr) else "")
                 out.append((f"done:{b}:{m['t0']}", f"worker {name} finished its turn{ends}: `rex-crew collect {name}`"))
@@ -2833,6 +2892,7 @@ def cmd_status(rex, a):
     if a.block and not any(b.get("block_id") == a.block for b in panes):
         die(f"no pane {a.block} in this session (see: rex-crew status)", 6)
     entries = {r["block"]: r for r in mine(rex, LIVE)}
+    notes = notes_of(rex, [e for e in entries.values() if not a.block or e["block"] == a.block])
     for b in panes:
         if a.block and b.get("block_id") != a.block:
             continue
@@ -2843,7 +2903,8 @@ def cmd_status(rex, a):
         if a.json:
             emit_json({"worker_state": clean(rec["state"]) if "state" in rec else None, "worker_label": clean(b["label"]) if "label" in b else None,
                        "block": clean(b["block_id"]), "worker_kind": clean(kind), "worker_question": clean(text),
-                       "worker_app": clean(rec["app"]) if "app" in rec else None, "agent": agent_of(entries[b["block_id"]]) if b["block_id"] in entries else None})
+                       "worker_app": clean(rec["app"]) if "app" in rec else None, "agent": agent_of(entries[b["block_id"]]) if b["block_id"] in entries else None,
+                       "worker_note": notes.get(entries[b["block_id"]]["name"]) if b["block_id"] in entries else None})
             continue
         full = oneline(kind + " " + text, 10 ** 9)
         shown = full if len(full) <= 100 else full[:90] + f"... (+{len(full) - 90} more chars: status {oneline(b['block_id'], 60)})"
@@ -2859,6 +2920,8 @@ def cmd_status(rex, a):
         elif rec.get("state") == "working" and e and isinstance(e.get("scr"), list) and len(e["scr"]) == 3:
             if screen_sig(rex.screen(b["block_id"], 30)) == e["scr"][0] and now - e["scr"][1] >= 60:
                 row.append(f"screen unchanged {fmt_age(now - e['scr'][1])}")
+        if e and notes.get(e["name"]):
+            row.append("note: " + notes[e["name"]])
         print("\t".join(row))
         if (a.full or a.block) and text:  # the whole prompt, as data: no line of it can pass for a row of this table
             print(data(text, "    "))

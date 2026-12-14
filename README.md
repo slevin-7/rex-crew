@@ -30,6 +30,8 @@ report:
 worker's own Rex status, and returns its report (`STATUS`, `CHANGED`, `VERIFIED`, `COMMIT`, `OPEN`, `NEXT`, `LEARNED`), the
 last commit, whether the tree is dirty, and the exit status of your `--verify` command. "Done" is never taken on
 trust: a missing report, a failed verify or uncommitted files make the result `unclean` (with `--no-commit` the planner commits, and uncommitted files are expected).
+A worker that needs a decision writes its question to a file and ends its turn instead of guessing; `collect` and `watch`
+pass it on, and your `send` answers it. A one-line progress note it may keep shows in `status` without waking anyone.
 
 **Roles.** `--role reviewer` gives a worker standing instructions plus its agent, model and budget, so the task file
 only says what is specific to this task. Twelve roles ship (`builder`, `explorer`, `reviewer`, `security`, `tester`,
@@ -226,7 +228,7 @@ rex-crew runs                        # ledger of started workers, kept on disk a
 # The ledger is ~/.local/state/rex-crew/runs.json (override: REX_CREW_STATE). An unreadable file is moved aside as
 # runs.json.corrupt-<time>, never overwritten (the newest 5 are kept, older ones are removed); a rex call that gets no answer
 # within REX_CREW_TIMEOUT seconds (default 120) stops with an error naming the host, and a `start` that failed half way closes its pane; a state path that cannot be written stops `start` before any pane opens.
-rex-crew status [BLOCK] [--full]    # every reporting pane: state and open question; BLOCK or --full print the whole prompt; blocked: how long it waits
+rex-crew status [BLOCK] [--full]    # every reporting pane: state, open question, the worker's progress note; BLOCK or --full print the whole prompt; blocked: how long it waits
 rex-crew watch [--until-idle] [--continue-after-limit] # in the background from Claude Code: a message into its conversation whenever a worker finishes or waits, and when watch stops
 rex-crew watch --log '~/logs/*.log' --match 'failed|merged'   # ... and new matching lines of these files
 rex-crew collect --waiting-after 120 --stalled-after 600   # LONG WAIT line for a prompt open that long; names a worker whose screen did not change (also on run)
