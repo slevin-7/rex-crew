@@ -5,7 +5,7 @@ import os, sys, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_rt_codex as rc  # noqa: E402  (module import: its test classes must not run twice)
 
-FORCED = '--settings \'{"env":{"CLAUDE_CODE_SUBAGENT_MODEL":"haiku","CLAUDE_CODE_SUBAGENT_MODEL_FORCE":"1","CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH":"1"}}\''
+FORCED = '--settings \'{"env":{"CLAUDE_CODE_SUBAGENT_MODEL":"haiku","CLAUDE_CODE_SUBAGENT_MODEL_FORCE":"1","CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH":"1"}'  # then the inbox hooks
 
 
 class Subagents(rc.Codex):

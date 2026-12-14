@@ -56,7 +56,7 @@ back to the orchestrator as text, with the command that answers it.
 `"after"` or `"files"` runs in waves: each call starts only the workers whose predecessors are merged.
 
 **Out of the way.** `--float` opens workers as minimized floating panes in your tab instead of new tabs. With
-[rex-sidecar](https://github.com/evgeny-golubev/rex-extensions) and rex-hub loaded, local floating workers show in
+[rex-sidecar](https://github.com/evgeny-golubev/rex-extensions) and rex-flow (formerly rex-hub) loaded, local floating workers show in
 the sidecar's HUB box.
 
 **Told, not polled.** `rex-crew watch`, run in the background from the orchestrator's Claude Code shell, writes
@@ -221,7 +221,7 @@ rex-crew approve BLOCK --match RE    # one-time Yes to the open prompt
 rex-crew deny BLOCK
 rex-crew answer BLOCK 2              # answer a worker's own question: option number or free text
 rex-crew answer BLOCK --text 2024    # free text that is only digits (plain digits press that option number)
-rex-crew send BLOCK "text"           # at its prompt: typed now; working: queued for its next prompt (collect or watch types it)
+rex-crew send BLOCK "text"           # at its prompt: typed now; working: Claude gets it after its next tool call (a hook), else collect or watch types it at its prompt
 rex-crew sh 'git -C /abs/repo log --oneline -3'   # any shell command on the host
 rex-crew runs                        # ledger of started workers, kept on disk across conversations; works without a session:
                                      # then it lists every session, with columns state name started host dir block session age
@@ -275,9 +275,9 @@ result says to give further work to a fresh worker.
 
 `--float` (before the command, or `REX_CREW_FLOAT=1`) opens every worker that call starts as a minimized floating
 pane in the session's active tab, through `rex do` and Rex's `session.new_layer`; open it from Rex's layer controls to
-watch. Everything else works as with a tab. On this machine, when `~/.config/rex/extensions/rex-hub` exists and the
+watch. Everything else works as with a tab. On this machine, when `~/.config/rex/extensions/rex-flow` (or the older `rex-hub`) exists and the
 call runs inside a Rex pane, each floating worker also gets a run file in `~/.config/rex/state/hub/`, so rex-sidecar
-shows it in that pane's HUB box with its state; rex-hub deletes such files 7 days after the worker ended.
+shows it in that pane's HUB box with its state; rex-flow deletes such files 7 days after the worker ended.
 
 `--preamble FILE` (on `start`, `run`, `fanout`; in a plan: `"preamble": "file.md"`, relative to the plan, the option wins) appends your standing
 instructions to every task, just before the report protocol. The file must exist and not be empty, or nothing is started (exit 6). The protocol itself

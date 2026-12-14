@@ -305,7 +305,7 @@ commands (`filter.lfs.*` is not reported): look at `git config --local --list`. 
 ```sh
 "$here/rex-crew" approve BLOCK --match 'make deploy'   # the one-time Yes on screen (never a lasting one; none offered: a person decides), only if the prompt still matches; always give --match, the worker may have moved on
 "$here/rex-crew" deny BLOCK                                  # Escape; then `send` what to do instead
-"$here/rex-crew" send BLOCK "Use the staging database."      # at its prompt: typed now; working: queued for its next prompt
+"$here/rex-crew" send BLOCK "Use the staging database."      # at its prompt: typed now; working: Claude reads it after its next tool call
 # BLOCK may also be the worker's name (newest run of this session), for send, approve, answer, deny, screen, status and close
 "$here/rex-crew" collect --policy policy.json               # then wait again: verify and report as before
 ```
@@ -314,7 +314,10 @@ commands (`filter.lfs.*` is not reported): look at `git config --local --list`. 
 explicitly takes `--force`). `send` to a worker that reports `working` queues the message (exit 0, `queued:`): a running
 `collect` or `watch` types it when the worker reaches its prompt, all queued messages as one, and the worker goes on with
 it as its next turn; with neither running it waits. A queued message that cannot be typed then stays queued and `collect`
-says so (ATTENTION). `send` refuses, and says why:
+says so (ATTENTION). A Claude Code worker gets a queued message sooner: rex-crew starts it with two hooks (merged into its
+inline `--settings`; a `--settings` file on the host turns this off), and `send` also puts the message into
+`.rex-crew/inbox-NAME/`. The worker reads it after its next tool call, or at the end of its turn, which it then goes on
+with. What the hooks did not hand over is typed at the prompt as before, never twice. Codex workers only queue. `send` refuses, and says why:
 - a worker whose agent has exited although its pane still reports `idle` (a shell would get the text): exit 5;
 - a message that starts with `!` (a shell command), a digit (Claude Code's survey takes it as a rating) or a slash command that
   widens permissions (`/permissions`, `/add-dir`, ...): exit 6, reword it;
@@ -389,7 +392,7 @@ exit 1, so read the lines above a worker's summary first.
 | `roles [ROLE]` | The roles a worker can take, or one role's file. |
 | `review NAME [--role R[,R2...]] [--agent A] [--base REF] [--as NAME]` | A fresh read-only reviewer on a finished worker's branch, or one per role (see "Review before you merge"). |
 | `fix NAME [--role R] [--agent A] [--verify CMD] [--as NAME] [--extra TEXT\|FILE]` | A fixer in the worker's checkout on the failed reviews of its current tip; refused while a review still runs or when none failed. |
-| `--float` (global, or `REX_CREW_FLOAT=1`) | Workers open as minimized floating panes in the session's active tab instead of new tabs; local ones also show in rex-sidecar's HUB box when rex-hub is installed. |
+| `--float` (global, or `REX_CREW_FLOAT=1`) | Workers open as minimized floating panes in the session's active tab instead of new tabs; local ones also show in rex-sidecar's HUB box when rex-flow (formerly rex-hub) is installed. |
 | `session LABEL` | The id of the session with that label on the host, created if missing. |
 | `doctor` | Is the host ready: claude (and codex) on its PATH, Rex's Claude Code hook installed, Rex's resume rule for claude in force. Then, per live worker, whether it comes back after a Rex server restart (and why not). Exit 1 if anything is not. Run it once per new host. |
 

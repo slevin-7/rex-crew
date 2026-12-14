@@ -424,7 +424,8 @@ local made = assert(rex.call("session.new_layer", { session_id = sid, window_id 
 rex.call("session.set_layer_state", { session_id = sid, layer_id = made.layer_id, state = "minimized" })
 return { block_ids = made.block_ids, layer_id = made.layer_id, session_id = sid, window_id = w.window_id }
 """
-HUB_EXT = os.path.expanduser("~/.config/rex/extensions/rex-hub")
+HUB_EXT = os.path.expanduser("~/.config/rex/extensions/rex-flow")  # rex-hub until rex-extensions 1.9.0 (14.12.2026); same run files
+HUB_EXT_OLD = os.path.expanduser("~/.config/rex/extensions/rex-hub")
 HUB_DIR = os.path.expanduser("~/.config/rex/state/hub")
 
 
@@ -1417,6 +1418,42 @@ def with_settings(agent_args, env):
     return args + ["--settings", json.dumps({"env": env}, separators=(",", ":"))]
 
 
+def inbox_hook(name, line):
+    """A hook command: hand the oldest message in the worker's inbox to Claude Code (LINE 1: after a tool call,
+    2: at the end of its turn) and take it out. mv first, so a message goes in exactly once, also against `send`."""
+    return (f'd="$CLAUDE_PROJECT_DIR/.rex-crew"; i="$d/inbox-{name}"; {{ [ -L "$d" ] || [ -L "$i" ]; }} && exit 0; '
+            f'for f in "$i"/*.m; do [ -f "$f" ] && [ ! -L "$f" ] && mv "$f" "$f.t" 2>/dev/null || continue; '
+            f'sed -n {line}p "$f.t"; rm -f "$f.t"; exit 0; done; exit 0')
+
+
+def with_inbox(agent_args, name):
+    """AGENT_ARGS with the inbox hooks merged into its one --settings (claude reads only one); (args, False) when the
+    worker's own --settings is a file on the host, which cannot be merged: then `send` queues as before."""
+    hooks = {"PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": inbox_hook(name, 1)}]}],
+             "Stop": [{"hooks": [{"type": "command", "command": inbox_hook(name, 2)}]}]}
+    args = list(agent_args)
+    for i, x in enumerate(args):
+        if x == "--settings" or x.startswith("--settings="):
+            raw = x.split("=", 1)[1] if "=" in x else (args[i + 1] if i + 1 < len(args) else "")
+            try:
+                cfg = json.loads(raw)
+            except ValueError:
+                return agent_args, False
+            if not isinstance(cfg, dict) or not isinstance(cfg.get("hooks", {}), dict) or any(
+                    not isinstance(cfg.get("hooks", {}).get(k, []), list) for k in hooks):
+                return agent_args, False
+            have = cfg.setdefault("hooks", {})
+            for k, v in hooks.items():
+                have[k] = have.get(k, []) + v
+            merged = json.dumps(cfg, separators=(",", ":"))
+            if "=" in x:
+                args[i] = "--settings=" + merged
+            else:
+                args[i + 1] = merged
+            return args, True
+    return args + ["--settings", json.dumps({"hooks": hooks}, separators=(",", ":"))], True
+
+
 def start(rex, a, agent_args):
     refuse_if_stopped("start")
     check_name(a.name)
@@ -1520,7 +1557,7 @@ def launch(rex, a, agent_args, task, claim):
         # a directory a worker used before may hold planted symlinks: never write through them
         pre = (have_agent(agent) + "if [ -L .rex-crew ]; then echo '@@LINK .rex-crew is a symlink'; exit 1; fi; "
                + (f"( export PATH=\"{HOST_PATH}:$PATH\"; codex login status ) >/dev/null 2>&1 || {{ echo @@NOLOGIN; exit 1; }}; " if agent == "codex" else "")
-               + f"mkdir -p .rex-crew && rm -f .rex-crew/report-{a.name}.md .rex-crew/ask-{a.name}.md .rex-crew/note-{a.name} .rex-crew/exit-{a.name} .rex-crew/task-{a.name}.b64 .rex-crew/task-{a.name}.md && "
+               + f"mkdir -p .rex-crew && rm -rf .rex-crew/inbox-{a.name} && mkdir .rex-crew/inbox-{a.name} && rm -f .rex-crew/report-{a.name}.md .rex-crew/ask-{a.name}.md .rex-crew/note-{a.name} .rex-crew/exit-{a.name} .rex-crew/task-{a.name}.b64 .rex-crew/task-{a.name}.md && "
                "x=$(git rev-parse --git-common-dir 2>/dev/null) && { grep -qx '.rex-crew/' \"$x/info/exclude\" 2>/dev/null || [ -L \"$x/info/exclude\" ] || echo '.rex-crew/' >> \"$x/info/exclude\"; }; ") if i == 0 else ""
         post = f" && base64 -d < .rex-crew/task-{a.name}.b64 > .rex-crew/task-{a.name}.md && rm .rex-crew/task-{a.name}.b64" if i + step >= len(b64) else ""
         head = "echo \"@@HEAD $(git rev-parse HEAD 2>/dev/null) $(git status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')\"; " if i == 0 else ""
@@ -1547,6 +1584,8 @@ def launch(rex, a, agent_args, task, claim):
     if agent == "claude" and sub:  # merged into the worker's own --settings, if it has one
         agent_args = with_settings(agent_args, {"CLAUDE_CODE_SUBAGENT_MODEL": sub, "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
                                                 "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH": "1"})
+    if agent == "claude":  # `send` to a working worker reaches it after its next tool call (or at its turn's end)
+        agent_args, claim["inbox"] = with_inbox(agent_args, a.name)
     has = lambda *opts: any(x in opts or any(x.startswith(o + "=") for o in opts) for x in agent_args)
     eff = claim.get("effort")
     if eff and agent == "claude" and not has("--effort"):
@@ -1587,7 +1626,7 @@ def launch(rex, a, agent_args, task, claim):
         die(f"rex run did not say which pane it started: {str(rex_out)[:200]!r}", 4)
     run = {**claim, "block": block, "verify": a.verify, "verify_timeout": a.verify_timeout,
            "trust": a.trust, "keep": a.keep, "state": "open", "t0": time.time()}
-    if rex.float and not rex.host and os.environ.get("REX_BLOCK") and os.path.isdir(HUB_EXT):
+    if rex.float and not rex.host and os.environ.get("REX_BLOCK") and (os.path.isdir(HUB_EXT) or os.path.isdir(HUB_EXT_OLD)):
         run["hub"] = {"id": f"crew-{a.name}-{int(run['t0'])}", "agent": agent, "mode": "interactive", "task": oneline(claim.get("task_head") or a.name, 200),
                       "cwd": a.dir, "session_id": made.get("session_id"), "window_id": made.get("window_id"),
                       "parent_block_id": os.environ["REX_BLOCK"], "started": int(run["t0"]), "status": "running",
@@ -2042,7 +2081,8 @@ def collect(rex, policy, timeout, only=None, rid=None, brief=False, as_json=Fals
                     ledger_update(r)
                     base[r["id"]] = (r["state"], r.get("t0"))
                     return
-                r["queue_note"] = why
+                if why:
+                    r["queue_note"] = why
             runs.remove(r)
             r["state"] = res["state"]
             if res["state"] == "blocked" and r.get("wait_since"):
@@ -2325,8 +2365,19 @@ def deliver_queued(rex, run):
         queue_write(run, [])
     if not q:
         return False, ""
-    text = "\n\n".join(q)
     try:
+        ids = [e["inbox"] for e in q if isinstance(e, dict)]
+        if ids:  # take back what the hook has not handed over yet: the rest reached the worker already
+            i = f".rex-crew/inbox-{run['name']}"
+            _, out = rex.sh(f"cd -- {shlex.quote(run['dir'])} || exit 97; " + "".join(
+                f"[ -f {i}/{m}.m ] && rm {i}/{m}.m && echo @@LEFT {m}; " for m in ids) + "echo @@OK")
+            if "@@OK" not in out:
+                die("could not look into the worker's inbox on the host", EXIT["error"])
+            left = set(re.findall(r"^@@LEFT (\d+)$", out, re.M))
+            q = [queue_text(e) for e in q if not isinstance(e, dict) or e["inbox"] in left]  # out of the inbox now: typed or kept as text
+            if not q:
+                return False, ""
+        text = "\n\n".join(queue_text(e) for e in q)
         rec = rex.status(run["block"])
         if rec.get("state") not in ("done", "idle"):  # it moved on since the caller looked: not at its prompt now
             die(f"the worker is {rec.get('state') or 'not reporting'} again", EXIT["blocked"])
@@ -2337,6 +2388,29 @@ def deliver_queued(rex, run):
         with ledger_lock():
             queue_write(run, q + queue_read(run))
         return False, LAST_DIE[0] if LAST_DIE else "not typed"
+
+
+INBOX_NOTE = "[rex-crew] A message from your orchestrator arrived while you worked. Take it into account now:\n"
+
+
+def to_inbox(rex, run, text):
+    """Put TEXT into the worker's inbox on the host, where its hook picks it up; the message's id, or None if that failed."""
+    mid = str(time.time_ns())
+    msg = INBOX_NOTE + text
+    body = (json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": msg}}) + "\n"
+            + json.dumps({"decision": "block", "reason": msg}) + "\n")
+    b64 = base64.b64encode(body.encode()).decode()
+    i = f".rex-crew/inbox-{run['name']}"
+    try:
+        _, out = rex.sh(f"cd -- {shlex.quote(run['dir'])} || exit 97; {{ [ -L .rex-crew ] || [ -L {i} ] || [ ! -d {i} ]; }} && exit 98; "
+                        f"printf %s {b64} | base64 -d > {i}/{mid}.p && mv {i}/{mid}.p {i}/{mid}.m && echo @@IN")
+    except SystemExit:
+        return None
+    return mid if "@@IN" in out else None
+
+
+def queue_text(e):
+    return e["text"] if isinstance(e, dict) else e
 
 
 def ask_path(run):
@@ -2419,10 +2493,13 @@ def cmd_send(rex, a):
     codex_quiet = not state and run and agent_of(run) == "codex" and codex_at_prompt(rex.screen(a.block, 16))
     if state == "working" and run and not resting(rex, a.block, rec):
         # typed now, a dialog that opens in the same second would take the Return: it waits for the worker's next prompt
+        mid = to_inbox(rex, run, text) if run.get("inbox") else None
         with ledger_lock():
-            queue_write(run, queue_read(run) + [text])
-        print(f"queued: {run['name']} is working; the message is typed at its next prompt by a running `rex-crew collect` or "
-              f"`rex-crew watch` ({len(queue_read(run))} queued). Quiet for minutes? It may wait on a person the status does not show: "
+            queue_write(run, queue_read(run) + [{"text": text, "inbox": mid} if mid else text])
+        how = ("it reaches the worker after its next tool call, or at the end of its turn; if it is still there then, "
+               "a running `rex-crew collect` or `rex-crew watch` types it" if mid else
+               "the message is typed at its next prompt by a running `rex-crew collect` or `rex-crew watch`")
+        print(f"queued: {run['name']} is working; {how} ({len(queue_read(run))} queued). Quiet for minutes? It may wait on a person the status does not show: "
               f"`rex-crew screen {a.block}`; one that does is `close`d and started again with a narrower task")
         return
     if state not in ("done", "idle") and not codex_quiet and not resting(rex, a.block, rec):

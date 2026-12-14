@@ -1,5 +1,5 @@
 """0.7 (ideas from Orca's orchestration): a question file instead of a dialog, a progress note, STATUS meanings."""
-import os, sys, unittest
+import json, os, subprocess, sys, unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
 from test_rex_crew import Base, rec  # noqa: E402
@@ -72,3 +72,65 @@ class StatusMeaning(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Inbox(Base):
+    """send to a working Claude worker goes into its inbox; its hook hands it over after a tool call or at its turn's end."""
+    def hook(self, d, name, line):
+        env = dict(os.environ, CLAUDE_PROJECT_DIR=d)
+        return subprocess.run(["sh", "-c", self.mod.inbox_hook(name, line)], env=env, capture_output=True, text=True).stdout
+
+    def started(self, *states):
+        d = self.workdir()
+        self.script("w1", *states)
+        self.assertEqual(self.cli("start", "w1", d, self.task)[0], 0)
+        self.assertTrue(os.path.isdir(f"{d}/.rex-crew/inbox-w1"))
+        self.assertTrue(self.ledger_runs()[-1]["inbox"])
+        return d
+
+    def test_the_hook_hands_a_message_over_once_and_collect_does_not_type_it(self):
+        d = self.started(rec("working"), rec("working"), rec("done"))
+        code, out, err = self.cli("send", self.block_of("w1"), "keep", "the", "old", "API")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("after its next tool call", out)
+        got = json.loads(self.hook(d, "w1", 1))
+        self.assertIn("keep the old API", got["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.hook(d, "w1", 2), "", "handed over once")
+        self.report(d, "w1")
+        code, out, err = self.cli("collect", "w1", "--timeout", "60")
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("keep the old API", [s["value"] for s in self.sent()])
+
+    def test_the_stop_hook_blocks_with_the_message(self):
+        d = self.started(rec("working"), rec("working"))
+        self.cli("send", self.block_of("w1"), "one", "more", "thing")
+        got = json.loads(self.hook(d, "w1", 2))
+        self.assertEqual(got["decision"], "block")
+        self.assertIn("one more thing", got["reason"])
+
+    def test_a_message_the_hook_did_not_take_is_typed_at_the_prompt(self):
+        d = self.started(rec("working"), rec("working"), rec("done"), rec("done"))
+        self.cli("send", self.block_of("w1"), "keep", "the", "old", "API")
+        self.report(d, "w1")
+        code, out, err = self.cli("collect", "w1", "--timeout", "60")
+        self.assertIn("keep the old API", [s["value"] for s in self.sent()])
+        self.assertEqual(os.listdir(f"{d}/.rex-crew/inbox-w1"), [], "taken out of the inbox, so the hook cannot hand it over twice")
+
+    def test_settings_merge_and_a_settings_file_falls_back(self):
+        args, ok = self.mod.with_inbox(["--settings", '{"env":{"A":"1"},"hooks":{"Stop":[{"hooks":[]}]}}'], "w1")
+        cfg = json.loads(args[1])
+        self.assertTrue(ok)
+        self.assertEqual(cfg["env"], {"A": "1"})
+        self.assertEqual(len(cfg["hooks"]["Stop"]), 2)
+        self.assertEqual(self.mod.with_inbox(["--settings", "/host/s.json"], "w1"), (["--settings", "/host/s.json"], False))
+
+
+class HubRename(Base):
+    def test_the_old_rex_hub_folder_still_counts(self):
+        from unittest import mock
+        ext, hub = self.workdir("ext"), f"{self.tmp.name}/hub"
+        self.script("w1", rec("working"))
+        with mock.patch.object(self.mod, "HUB_EXT", f"{self.tmp.name}/none"), mock.patch.object(self.mod, "HUB_EXT_OLD", ext), \
+                mock.patch.object(self.mod, "HUB_DIR", hub), mock.patch.dict(os.environ, {"REX_BLOCK": "block:parent"}):
+            self.assertEqual(self.cli("--float", "start", "w1", self.workdir(), self.task)[0], 0)
+        self.assertEqual(len(os.listdir(hub)), 1)
