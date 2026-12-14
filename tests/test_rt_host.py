@@ -50,7 +50,7 @@ class TestTaskUpload(HostBase):
 
     def test_task_sizes_around_the_piece_boundary(self):
         # base64 pieces are 30000 characters = 22500 raw bytes
-        proto = len(self.mod.REPORT_PROTOCOL.format(report=".rex-crew/report-w1.md", ask=".rex-crew/ask-w1.md", note=".rex-crew/note-w1").encode())
+        proto = len(self.mod.REPORT_PROTOCOL.format(report=".rex-crew/report-w1.md", ask=".rex-crew/ask-w1.md", note=".rex-crew/note-w1", decide=".rex-crew/decide-w1.md").encode())
         for n in (22500 - proto - 1, 22500 - proto, 22500 - proto + 1, 22500 * 2 - proto, 70000):
             d = self.workdir(f"t{n}")
             body = b"x" * n

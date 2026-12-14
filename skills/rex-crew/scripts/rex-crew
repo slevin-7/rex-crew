@@ -33,6 +33,9 @@ work at all (no access, a broken tool); blocked means only the user can decide (
 Rules: do not rename the Rex session, do not push, run one shell command per call.
 If only the user can decide something, do not guess and do not ask in a dialog: write the question, and the choices one
 per line, to `{ask}`, then end your turn. The answer comes as your next message.
+If a decision is open but you can go on under a sensible assumption, do not stop: write the question, your assumption and
+the other choices to `{decide}`, and keep working on that assumption. The answer may arrive as a message while you work;
+then follow it and undo what it rules out. Name in OPEN what you decided on your own.
 While you work, you may keep one line of progress in `{note}` (overwrite it each time, e.g. "tests run, 3 of 5 green").
 It shows in `rex-crew status`; nobody is woken by it.
 Plain read commands such as `git status`, `git log`, `git diff`, `git show`, `grep -n PATTERN FILE`, `sed -n A,Bp FILE`, `ls` and `cat`
@@ -1418,12 +1421,13 @@ def with_settings(agent_args, env):
     return args + ["--settings", json.dumps({"env": env}, separators=(",", ":"))]
 
 
-def inbox_hook(name, line):
-    """A hook command: hand the oldest message in the worker's inbox to Claude Code (LINE 1: after a tool call,
-    2: at the end of its turn) and take it out. mv first, so a message goes in exactly once, also against `send`."""
-    return (f'd="$CLAUDE_PROJECT_DIR/.rex-crew"; i="$d/inbox-{name}"; {{ [ -L "$d" ] || [ -L "$i" ]; }} && exit 0; '
+def inbox_hook(name, line, base='"$CLAUDE_PROJECT_DIR/.rex-crew"'):
+    """A hook command: hand the oldest message in the worker's inbox to the agent (LINE 1: after a tool call,
+    2: at the end of its turn) and take it out. mv first, so a message goes in exactly once, also against `send`.
+    Codex runs hooks in the session's directory and has no project variable: BASE is then `.rex-crew`."""
+    return (f'd={base}; i="$d/inbox-{name}"; {{ [ -L "$d" ] || [ -L "$i" ]; }} && exit 0; '
             f'for f in "$i"/*.m; do [ -f "$f" ] && [ ! -L "$f" ] && mv "$f" "$f.t" 2>/dev/null || continue; '
-            f'sed -n {line}p "$f.t"; rm -f "$f.t"; exit 0; done; exit 0')
+            f'sed -n {line}p "$f.t"; rm -f "$f.t"; exit 0; done; ' + ("echo '{}'; " if line == 2 else "") + "exit 0")  # Codex: a Stop hook prints JSON
 
 
 def with_inbox(agent_args, name):
@@ -1452,6 +1456,18 @@ def with_inbox(agent_args, name):
                 args[i + 1] = merged
             return args, True
     return args + ["--settings", json.dumps({"hooks": hooks}, separators=(",", ":"))], True
+
+
+OWN_CODEX_HOOKS = ("c=\"${CODEX_HOME:-$HOME/.codex}\"; { [ -s \"$c/hooks.json\" ] || [ -e .codex/hooks.json ] || "
+                   "grep -qs '^[[:space:]]*\\[\\[*hooks' \"$c/config.toml\" .codex/config.toml; } && echo @@OWNHOOKS; ")
+
+
+def codex_inbox_args(name):
+    """Codex's form of the inbox hooks: -c overrides (TOML, a JSON string is a valid TOML string) plus the trust bypass,
+    or Codex skips hooks nobody reviewed. Only used when the host has no hooks of its own (see launch)."""
+    hook = lambda line: '[{type="command",command=%s}]' % json.dumps(inbox_hook(name, line, ".rex-crew"))
+    return ["-c", f'hooks.PostToolUse=[{{matcher="*",hooks={hook(1)}}}]', "-c", f"hooks.Stop=[{{hooks={hook(2)}}}]",
+            "--dangerously-bypass-hook-trust"]
 
 
 def start(rex, a, agent_args):
@@ -1541,7 +1557,7 @@ def launch(rex, a, agent_args, task, claim):
     agent = claim["agent"]
     exec_mode = agent == "codex" and bool(getattr(a, "codex_exec", False))
     task += (REPORT_PROTOCOL_EXEC if exec_mode else REPORT_PROTOCOL).format(report=f".rex-crew/report-{a.name}.md", ask=f".rex-crew/ask-{a.name}.md",
-                                                                       note=f".rex-crew/note-{a.name}").encode()
+                                                                       note=f".rex-crew/note-{a.name}", decide=f".rex-crew/decide-{a.name}.md").encode()
     if claim.get("plan_first"):
         task += PLAN_FIRST.encode()
     if claim.get("advisor") and agent == "claude":  # offered as a deferred tool, it went unused in every run we checked (09.12.2026)
@@ -1557,7 +1573,10 @@ def launch(rex, a, agent_args, task, claim):
         # a directory a worker used before may hold planted symlinks: never write through them
         pre = (have_agent(agent) + "if [ -L .rex-crew ]; then echo '@@LINK .rex-crew is a symlink'; exit 1; fi; "
                + (f"( export PATH=\"{HOST_PATH}:$PATH\"; codex login status ) >/dev/null 2>&1 || {{ echo @@NOLOGIN; exit 1; }}; " if agent == "codex" else "")
-               + f"mkdir -p .rex-crew && rm -rf .rex-crew/inbox-{a.name} && mkdir .rex-crew/inbox-{a.name} && rm -f .rex-crew/report-{a.name}.md .rex-crew/ask-{a.name}.md .rex-crew/note-{a.name} .rex-crew/exit-{a.name} .rex-crew/task-{a.name}.b64 .rex-crew/task-{a.name}.md && "
+               # the trust bypass of the inbox hooks would run the host's own Codex hooks unreviewed too: then no inbox
+               # shortcut: looks at the usual places only (CODEX_HOME, this directory's .codex), not at /etc/codex or a parent's .codex
+               + (OWN_CODEX_HOOKS if agent == "codex" else "")
+               + f"mkdir -p .rex-crew && rm -rf .rex-crew/inbox-{a.name} && mkdir .rex-crew/inbox-{a.name} && rm -f .rex-crew/report-{a.name}.md .rex-crew/ask-{a.name}.md .rex-crew/decide-{a.name}.md .rex-crew/note-{a.name} .rex-crew/exit-{a.name} .rex-crew/task-{a.name}.b64 .rex-crew/task-{a.name}.md && "
                "x=$(git rev-parse --git-common-dir 2>/dev/null) && { grep -qx '.rex-crew/' \"$x/info/exclude\" 2>/dev/null || [ -L \"$x/info/exclude\" ] || echo '.rex-crew/' >> \"$x/info/exclude\"; }; ") if i == 0 else ""
         post = f" && base64 -d < .rex-crew/task-{a.name}.b64 > .rex-crew/task-{a.name}.md && rm .rex-crew/task-{a.name}.b64" if i + step >= len(b64) else ""
         head = "echo \"@@HEAD $(git rev-parse HEAD 2>/dev/null) $(git status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')\"; " if i == 0 else ""
@@ -1565,6 +1584,8 @@ def launch(rex, a, agent_args, task, claim):
         h = re.search(r"@@HEAD ([0-9a-f]{7,64}) (\d+)", out)
         if h:
             claim["head0"], claim["dirty0"] = h.group(1), int(h.group(2))
+        if "@@OWNHOOKS" in out:
+            claim["own_hooks"] = True
         if "@@NOLOGIN" in out:
             die("codex on the host is not logged in (`codex login status` failed there, with the PATH the worker gets): "
                 "log in on the host once, then start again. Nothing was started", EXIT["error"])
@@ -1594,8 +1615,12 @@ def launch(rex, a, agent_args, task, claim):
         agent_args = ["-c", f'model_reasoning_effort="{"xhigh" if eff == "max" else eff}"', *agent_args]
     if claim.get("plan_first") and agent == "claude" and not has("--permission-mode", "--dangerously-skip-permissions"):
         agent_args = ["--permission-mode", "plan", *agent_args]  # the plan comes back as Claude Code's own approval dialog
+    ch = getattr(a, "codex_hooks", None)  # "trust": the host's own hooks may run unreviewed anyway, so the inbox may come
+    if agent == "codex" and not exec_mode and (ch == "trust" or (not ch and not claim.get("own_hooks"))) and not has(
+            "--enable", "--disable", "--dangerously-bypass-hook-trust") and not any("hooks" in x for x in agent_args):
+        agent_args, claim["inbox"] = codex_inbox_args(a.name) + agent_args, True  # as for Claude: `send` reaches it mid-turn
     if agent == "codex":  # `codex [OPTIONS] PROMPT`; a variadic option (--image) would swallow the prompt: `--` ends the options
-        top, sub_ = codex_defaults(agent_args, bool(getattr(a, "read_only", False)), exec_mode, getattr(a, "codex_hooks", None))
+        top, sub_ = codex_defaults(agent_args, bool(getattr(a, "read_only", False)), exec_mode, getattr(a, "codex_hooks", None) or claim.get("inbox"))
         q = lambda xs: " ".join(shlex.quote(x) for x in xs)
         if exec_mode:  # no screen, no dialogs: JSON events to a file, the final message is the report, the exit status is kept
             words = (q(top) + " exec --json " + q(sub_ + agent_args) + f" -o .rex-crew/report-{a.name}.md -- " + shlex.quote(prompt)
@@ -1670,6 +1695,8 @@ def finish(rex, run):
     rep = (f"if [ -L .rex-crew ] || [ -L {f} ]; then printf @LINK@; elif [ -f {f} ]; then head -c {REPORT_MAX + 1} {f} | base64 | tr -d '\\n'; fi; echo; ")
     fa = ask_path(run)
     ask = f"if [ ! -L .rex-crew ] && [ ! -L {fa} ] && [ -f {fa} ]; then head -c {ASK_MAX} {fa} | base64 | tr -d '\\n'; fi; echo; "
+    fd = f".rex-crew/decide-{run['name']}.md"
+    ask += f"echo {m}DECIDE; if [ ! -L .rex-crew ] && [ ! -L {fd} ] && [ -f {fd} ]; then head -c {ASK_MAX} {fd} | base64 | tr -d '\\n'; fi; echo; "
     script = (f"cd -- {d} || exit 97; echo {m}ASK; {ask}echo {m}REPORT; {rep}"
               f"echo {m}GIT; git log -1 --format='%h %s' 2>/dev/null; echo \"head $(git rev-parse HEAD 2>/dev/null)\"; echo \"branch $(git branch --show-current 2>/dev/null) · dirty $(git status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ') · untracked $(git ls-files --others --exclude-standard 2>/dev/null | wc -l | tr -d ' ')\"; "
               f"echo {m}VERIFY; " + (watched(verify, vt, m) if verify else f"echo {m}VRC none"))
@@ -1690,9 +1717,13 @@ def finish(rex, run):
         notes.append(f"the report is longer than {REPORT_MAX} bytes: cut")
     report = clean(body.decode("utf-8", "replace")).strip()
     try:
-        asked = clean(base64.b64decode(re.sub(r"\s", "", part(m + "ASK", m + "REPORT"))).decode("utf-8", "replace")).strip()
+        asked = clean(base64.b64decode(re.sub(r"\s", "", part(m + "ASK", m + "DECIDE"))).decode("utf-8", "replace")).strip()
     except ValueError:
         asked = ""
+    try:
+        decided = clean(base64.b64decode(re.sub(r"\s", "", part(m + "DECIDE", m + "REPORT"))).decode("utf-8", "replace")).strip()
+    except ValueError:
+        decided = ""
     if rc0 == 97:
         notes.append("the directory is gone on the host: nothing could be read")
     elif m + "REPORT" not in out or m + "VRC" not in out:
@@ -1709,7 +1740,11 @@ def finish(rex, run):
     said = [w for w in said if w in ("done", "blocked", "failed")]
     if asked:  # its question file: it waits for an answer, so no report yet is expected
         res["question"] = asked
+    if decided:
+        res["decision"] = decided
     res["attention"] = notes + [x for x in (
+        None if not decided else f"the worker decided an open question on its own assumption (decision below) and went on: "
+                                 f"confirm or correct it with `rex-crew send {run['name']} TEXT`",
         None if not asked else f"the worker asks a question (below) and waits: answer with `rex-crew send {run['name']} TEXT`, then collect again",
         None if report or notes or asked else "the worker wrote no report file",
         None if not report or said else "the report has no STATUS line (done, blocked or failed); do not read it as clean",
@@ -1933,6 +1968,7 @@ def run_json(run, res, note=None):
             "kind": oneline(res.get("kind") or state, 30) if state in ("blocked", "error") else None,
             "worker_question": clean(res.get("question") or "") if state in ("blocked", "error") or res.get("question") else None,
             "worker_prompt": clean(res.get("prompt") or "") if state in ("blocked", "error") else None,
+            "worker_decision": clean(res.get("decision") or "") or None,
             "worker_answer_commands": answer_lines(run, res) if state in ("blocked", "error") and "block" in run else [],
             "attention": [clean(x) for x in res.get("attention") or []],
             "worker_git": [oneline(x, 300) for x in res["git"].splitlines()] if done else None,
@@ -1966,6 +2002,8 @@ def show(run, res, brief=False):
             print(f"ATTENTION: {x}")
         if res.get("question") and res["state"] not in ("blocked", "error"):
             print("question:\n" + data(clean(res["question"])))
+        if res.get("decision"):
+            print("decision:\n" + data(clean(res["decision"])))
         print("git: " + " · ".join(oneline(x, 300) for x in res["git"].splitlines()))
         print(tokens_line(res.get("tokens"), res.get("context"))
               + ("   (advisor offered, never asked)" if run.get("advisor") and res.get("tokens") and not any(k.startswith("advisor") for k in res["tokens"]) else ""))
@@ -2418,18 +2456,21 @@ def ask_path(run):
 
 
 def clear_ask(rex, run):
-    """A message to the worker answers its question file: remove it, or the next collect shows the old question again."""
+    """A message to the worker answers its question or decision file: remove them, or the next collect shows the old one again.
+    shortcut: any message counts as the answer; a file per question would tell them apart, if a worker ever needs that."""
     if run and run.get("dir"):
         try:
-            rex.sh(f"cd -- {shlex.quote(run['dir'])} && rm -f {ask_path(run)}")
+            rex.sh(f"cd -- {shlex.quote(run['dir'])} && rm -f {ask_path(run)} .rex-crew/decide-{run['name']}.md")
         except SystemExit:
             warn(f"{run['name']}: its answered question file could not be removed; the next collect may show it again")
 
 
 def notes_of(rex, runs):
-    """Each worker's one-line progress note, {name: text}, in one host call; {} if the host does not answer."""
-    script = "".join(f"echo @@N {r['name']} $( (cd -- {shlex.quote(r['dir'])} && [ ! -L .rex-crew ] && [ ! -L .rex-crew/note-{r['name']} ] "
-                     f"&& head -c {NOTE_MAX} .rex-crew/note-{r['name']} 2>/dev/null) | base64 | tr -d '\\n'); "
+    """Each worker's one-line progress note and open decision, {name: text} and {"D" + name: text}, in one host call;
+    {} if the host does not answer."""
+    rd = lambda r, f, n: (f"$( (cd -- {shlex.quote(r['dir'])} && [ ! -L .rex-crew ] && [ ! -L .rex-crew/{f} ] "
+                          f"&& head -c {n} .rex-crew/{f} 2>/dev/null) | base64 | tr -d '\\n')")
+    script = "".join(f"echo @@N {r['name']} {rd(r, 'note-' + r['name'], NOTE_MAX)}; echo @@N D{r['name']} {rd(r, 'decide-' + r['name'] + '.md', ASK_MAX)}; "
                      for r in runs if r.get("dir"))
     if not script:
         return {}
@@ -2444,7 +2485,7 @@ def notes_of(rex, runs):
         except ValueError:
             continue
         if t:
-            got[name] = t
+            got[name] = t if not name.startswith("D") else clean(base64.b64decode(b).decode("utf-8", "replace")).strip()
     return got
 
 
@@ -2702,6 +2743,26 @@ def watch_events(rex, runs, memo, now):
     return out
 
 
+DECIDE_EVERY = 60  # seconds between looks for open decisions: each look opens a throwaway tab on the host
+
+
+def decide_events(rex, runs):
+    """Workers that wrote an open decision and keep working, as (key, line); a changed file is news again."""
+    live = [r for r in runs if r.get("dir") and r.get("block") and not r.get("codex_exec")]
+    if not live:
+        return []
+    script = "".join(f"( cd -- {shlex.quote(r['dir'])} && f=.rex-crew/decide-{r['name']}.md && [ ! -L .rex-crew ] && [ -f \"$f\" ] && [ ! -L \"$f\" ] "
+                     f"&& echo \"@@D {r['name']} $(cksum < \"$f\" | cut -d' ' -f1)\" ); " for r in live) + "echo @@OK"
+    try:
+        _, out = rex.sh(script)
+    except SystemExit:
+        return []
+    got = dict(re.findall(r"^@@D (\S+) (\d+)$", out, re.M))
+    return [(f"decide:{r['block']}:{got[r['name']]}",
+             f"worker {r['name']} wants a decision but keeps working on its own assumption: `rex-crew status {r['block']}` shows it; "
+             f"answer with `rex-crew send {r['name']} TEXT`") for r in live if r["name"] in got]
+
+
 def continue_after_limit(rex, runs, memo, now):
     """Workers that stopped at the usage limit get `continue` once the limit has reset (watch --continue-after-limit)."""
     out = []
@@ -2913,7 +2974,11 @@ def watch_loop(rex, a):
         lines = []
         if a.continue_after_limit:
             lines += continue_after_limit(rex, runs, memo, now)
-        for key, line in watch_events(rex, runs, memo, now):
+        events = watch_events(rex, runs, memo, now)
+        if now - memo.get("@decide", 0) >= DECIDE_EVERY:
+            memo["@decide"] = now
+            events += decide_events(rex, runs)
+        for key, line in events:
             if key in told:
                 continue
             # a prompt that a running collect answers within seconds is not news: tell only one that stays open
@@ -2981,7 +3046,8 @@ def cmd_status(rex, a):
             emit_json({"worker_state": clean(rec["state"]) if "state" in rec else None, "worker_label": clean(b["label"]) if "label" in b else None,
                        "block": clean(b["block_id"]), "worker_kind": clean(kind), "worker_question": clean(text),
                        "worker_app": clean(rec["app"]) if "app" in rec else None, "agent": agent_of(entries[b["block_id"]]) if b["block_id"] in entries else None,
-                       "worker_note": notes.get(entries[b["block_id"]]["name"]) if b["block_id"] in entries else None})
+                       "worker_note": notes.get(entries[b["block_id"]]["name"]) if b["block_id"] in entries else None,
+                       "worker_decision": notes.get("D" + entries[b["block_id"]]["name"]) if b["block_id"] in entries else None})
             continue
         full = oneline(kind + " " + text, 10 ** 9)
         shown = full if len(full) <= 100 else full[:90] + f"... (+{len(full) - 90} more chars: status {oneline(b['block_id'], 60)})"
@@ -2999,9 +3065,14 @@ def cmd_status(rex, a):
                 row.append(f"screen unchanged {fmt_age(now - e['scr'][1])}")
         if e and notes.get(e["name"]):
             row.append("note: " + notes[e["name"]])
+        dec = notes.get("D" + e["name"]) if e else None
+        if dec:
+            row.append("decision open: " + oneline(dec, 80) + f" (answer: send {e['name']} TEXT)")
         print("\t".join(row))
         if (a.full or a.block) and text:  # the whole prompt, as data: no line of it can pass for a row of this table
             print(data(text, "    "))
+        if (a.full or a.block) and dec:
+            print("    decision:\n" + data(dec, "    "))
 
 
 # What doctor asks the host, in one throwaway tab: the agents, Rex's Claude Code hook, the resume rules in force.

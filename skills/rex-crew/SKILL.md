@@ -317,7 +317,11 @@ it as its next turn; with neither running it waits. A queued message that cannot
 says so (ATTENTION). A Claude Code worker gets a queued message sooner: rex-crew starts it with two hooks (merged into its
 inline `--settings`; a `--settings` file on the host turns this off), and `send` also puts the message into
 `.rex-crew/inbox-NAME/`. The worker reads it after its next tool call, or at the end of its turn, which it then goes on
-with. What the hooks did not hand over is typed at the prompt as before, never twice. Codex workers only queue. `send` refuses, and says why:
+with. What the hooks did not hand over is typed at the prompt as before, never twice. An interactive Codex worker gets the
+same two hooks as `-c hooks.…` overrides with `--dangerously-bypass-hook-trust` (Codex skips hooks nobody reviewed), but only
+when the host has no Codex hooks of its own (`$CODEX_HOME/hooks.json`, `[hooks…]` in its `config.toml`, or a `.codex/` in DIR):
+the bypass would run those unreviewed too. `--codex-hooks trust` says they may run, and the inbox comes anyway. Otherwise,
+and with `--codex-exec`, Codex workers only queue. `send` refuses, and says why:
 - a worker whose agent has exited although its pane still reports `idle` (a shell would get the text): exit 5;
 - a message that starts with `!` (a shell command), a digit (Claude Code's survey takes it as a rating) or a slash command that
   widens permissions (`/permissions`, `/add-dir`, ...): exit 6, reword it;
@@ -365,6 +369,11 @@ Every task now tells the worker to ask this way on purpose: it writes the questi
 `collect` prints that file as the question (`ATTENTION: the worker asks a question ...`, no report reminder), `watch` says the worker
 "asks you a question", and the `send` that answers it removes the file. While it works, a worker may keep one line of progress in
 `.rex-crew/note-NAME`: `status` shows it as `note: ...` (`worker_note` in `--json`); it wakes nobody.
+A worker that can go on under an assumption does not stop for a decision: it writes the question, its assumption and the
+other choices to `.rex-crew/decide-NAME.md` and keeps working. `watch` looks for such files once a minute (one host call for
+all workers) and says "wants a decision but keeps working"; `status` shows `decision open: ...` (the whole text with `BLOCK`
+or `--full`, `worker_decision` in `--json`). Your `send` reaches the worker mid-turn through its inbox, and removes the file
+(any message counts as the answer). A decision still open when the turn ends comes back from `collect` under ATTENTION.
 STATUS `done` means the worker finished, even when its checks found problems (they are in `OPEN`); `failed` means it could not do the work at all.
 A turn that ends while Claude Code's footer shows the worker's own background job (`1 shell`, `1 monitor`) is not the end: Claude Code starts its next turn when the job ends,
 so `collect` keeps waiting ("waits on its own background job") and `watch` stays quiet. A worker that stopped at the usage limit gets an `ATTENTION:` line with the reset time
@@ -426,7 +435,7 @@ Bug reports: `rex-crew --version`, and `touch ~/.local/state/rex-crew/debug.log`
 
 **Prefer `--codex-exec`** (plan key `codex_exec`): the worker runs `codex exec` instead of the interactive CLI. No startup dialogs, no screen to read, no prompts; its final message is saved as the report and its exit status ends the turn (non-zero comes back under ATTENTION). It takes no messages afterwards: a follow-up is a new worker. In a real run it needed a third of the tokens of the interactive CLI for the same question.
 
-Every Codex worker starts with `--no-daemon` (a shared daemon with other feature settings showed a dialog, and on one host the sign-in screen), `--disable hooks` (unless `--codex-hooks` asks for them), and a sandbox instead of approval prompts: `-s workspace-write` (`-s read-only` for a read-only role with `--codex-exec`), and in the interactive mode `-a never`, so a command the sandbox refuses fails back to Codex instead of waiting for a person nobody sees. Your own `-s`, `-a`, `--enable`/`--disable` or `--yolo` after `--` replace these. The worktree sandbox blocks the network and writes outside DIR: give `-- -s danger-full-access` only when the user decided so.
+Every Codex worker starts with `--no-daemon` (a shared daemon with other feature settings showed a dialog, and on one host the sign-in screen), `--disable hooks` (unless `--codex-hooks` asks for them, or the inbox hooks run: see `send`), and a sandbox instead of approval prompts: `-s workspace-write` (`-s read-only` for a read-only role with `--codex-exec`), and in the interactive mode `-a never`, so a command the sandbox refuses fails back to Codex instead of waiting for a person nobody sees. Your own `-s`, `-a`, `--enable`/`--disable` or `--yolo` after `--` replace these. The worktree sandbox blocks the network and writes outside DIR: give `-- -s danger-full-access` only when the user decided so.
 
 The interactive mode, when you need it (`send` follow-ups):
 - Some Codex versions report no status to Rex at all. rex-crew then reads the screen: `esc to interrupt` is working, a numbered dialog is `needs you`, its idle input line twice in a row is done.

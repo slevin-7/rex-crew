@@ -31,7 +31,9 @@ worker's own Rex status, and returns its report (`STATUS`, `CHANGED`, `VERIFIED`
 last commit, whether the tree is dirty, and the exit status of your `--verify` command. "Done" is never taken on
 trust: a missing report, a failed verify or uncommitted files make the result `unclean` (with `--no-commit` the planner commits, and uncommitted files are expected).
 A worker that needs a decision writes its question to a file and ends its turn instead of guessing; `collect` and `watch`
-pass it on, and your `send` answers it. A one-line progress note it may keep shows in `status` without waking anyone.
+pass it on, and your `send` answers it. A decision it can make on an assumption does not stop it: it writes the question
+down and keeps working, `watch` tells you, and your answer reaches it mid-turn. A one-line progress note it may keep shows
+in `status` without waking anyone.
 
 **Roles.** `--role reviewer` gives a worker standing instructions plus its agent, model and budget, so the task file
 only says what is specific to this task. Twelve roles ship (`builder`, `explorer`, `reviewer`, `security`, `tester`,
@@ -221,7 +223,7 @@ rex-crew approve BLOCK --match RE    # one-time Yes to the open prompt
 rex-crew deny BLOCK
 rex-crew answer BLOCK 2              # answer a worker's own question: option number or free text
 rex-crew answer BLOCK --text 2024    # free text that is only digits (plain digits press that option number)
-rex-crew send BLOCK "text"           # at its prompt: typed now; working: Claude gets it after its next tool call (a hook), else collect or watch types it at its prompt
+rex-crew send BLOCK "text"           # at its prompt: typed now; working: Claude (and Codex, see SKILL.md) gets it after its next tool call (a hook), else collect or watch types it at its prompt
 rex-crew sh 'git -C /abs/repo log --oneline -3'   # any shell command on the host
 rex-crew runs                        # ledger of started workers, kept on disk across conversations; works without a session:
                                      # then it lists every session, with columns state name started host dir block session age
@@ -340,7 +342,7 @@ Every Codex worker starts with these, unless your own arguments after `--` say o
 | Flag | Why |
 |---|---|
 | `--no-daemon` | a shared Codex daemon with other feature settings showed a dialog before the first turn, and on one host the sign-in screen |
-| `--disable hooks` | no "Hooks need review" dialog (`--codex-hooks skip\|trust` keeps hooks on and answers it) |
+| `--disable hooks` | no "Hooks need review" dialog (`--codex-hooks skip\|trust` keeps hooks on and answers it). Not when the inbox hooks run instead: a host without Codex hooks of its own, or `--codex-hooks trust` |
 | `-s workspace-write` | writes only inside the worktree; `-s read-only` for a read-only role with `--codex-exec` |
 | `-a never` (interactive only) | a command the sandbox refuses fails back to Codex instead of waiting for a prompt nobody sees |
 

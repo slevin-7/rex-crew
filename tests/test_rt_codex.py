@@ -19,6 +19,12 @@ def cx(state, kind=None, msg=None, **kw):
 
 
 class Codex(Base):
+    def setUp(self):
+        super().setUp()
+        # as if the host had Codex hooks of its own: no inbox, hooks off (the inbox has its own tests in test_rt_v07)
+        p = mock.patch.object(self.mod, "OWN_CODEX_HOOKS", "echo @@OWNHOOKS; ")
+        p.start(); self.addCleanup(p.stop)
+
     def start(self, name, script=(), d=None, *extra):
         d = d or self.workdir(name)
         self.script(name, *script)
