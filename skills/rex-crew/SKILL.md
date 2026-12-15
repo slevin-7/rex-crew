@@ -135,6 +135,12 @@ session. Entries older than a day are not counted for that warning.
 **watch never stops in silence:** however it ends (`--timeout`, `--until-idle`, an error, SIGTERM or SIGHUP), it sends one last
 message, "watch has STOPPED (why)". From then on nothing tells you about your workers: start it again, or poll
 `rex-crew status`. Only SIGKILL or a crash of the machine ends it without that message (its `watch-*.json` then has no end).
+**After an update, leave watch running:** when its rex-crew file changes on disk (`git pull`), watch restarts itself with the
+new version, same process and arguments, and keeps what it already told; no STOPPED message. Not after `/plugin update`,
+which installs to a new directory: restart watch then. A host that does not answer for 5 minutes is told once
+("host X has not answered"), and again when it answers; a worker that reported a status and then reports none for
+2 minutes is told as "no longer reports a status" (its program ended, e.g. after a network drop). `status` hides
+rex-crew's own throwaway tabs (`crew-sh`).
 
 ### Fan out from one plan, integrate afterwards
 
@@ -435,7 +441,8 @@ Bug reports: `rex-crew --version`, and `touch ~/.local/state/rex-crew/debug.log`
 
 **Prefer `--codex-exec`** (plan key `codex_exec`): the worker runs `codex exec` instead of the interactive CLI. No startup dialogs, no screen to read, no prompts; its final message is saved as the report and its exit status ends the turn (non-zero comes back under ATTENTION). It takes no messages afterwards: a follow-up is a new worker. In a real run it needed a third of the tokens of the interactive CLI for the same question.
 
-Every Codex worker starts with `--no-daemon` (a shared daemon with other feature settings showed a dialog, and on one host the sign-in screen), `--disable hooks` (unless `--codex-hooks` asks for them, or the inbox hooks run: see `send`), and a sandbox instead of approval prompts: `-s workspace-write` (`-s read-only` for a read-only role with `--codex-exec`), and in the interactive mode `-a never`, so a command the sandbox refuses fails back to Codex instead of waiting for a person nobody sees. Your own `-s`, `-a`, `--enable`/`--disable` or `--yolo` after `--` replace these. The worktree sandbox blocks the network and writes outside DIR: give `-- -s danger-full-access` only when the user decided so.
+Every Codex worker starts with `--no-daemon` (a shared daemon with other feature settings showed a dialog, and on one host the sign-in screen), `--disable hooks` (unless `--codex-hooks` asks for them, or the inbox hooks run: see `send`), and a sandbox instead of approval prompts: `-s workspace-write` (`-s read-only` for a read-only role with `--codex-exec`), and in the interactive mode `-a never`, so a command the sandbox refuses fails back to Codex instead of waiting for a person nobody sees. Your own `-s`, `-a`, `--enable`/`--disable` or `--yolo` after `--` replace these. The worktree sandbox blocks the network and writes outside DIR: give `-- -s danger-full-access` only when the user decided so. The sandbox also keeps `.git` read-only, even with `--add-dir .git`: a Codex worker cannot commit. Its task says so
+("Do not commit", as with `--no-commit`), and `collect` does not flag its uncommitted changes: commit them yourself.
 
 The interactive mode, when you need it (`send` follow-ups):
 - Some Codex versions report no status to Rex at all. rex-crew then reads the screen: `esc to interrupt` is working, a numbered dialog is `needs you`, its idle input line twice in a row is done.

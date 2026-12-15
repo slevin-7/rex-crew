@@ -1563,6 +1563,8 @@ def launch(rex, a, agent_args, task, claim):
     if claim.get("advisor") and agent == "claude":  # offered as a deferred tool, it went unused in every run we checked (09.12.2026)
         task += (f"You have an advisor, a stronger model ({claim['advisor']}), as the tool `advisor` (load it with ToolSearch if it is "
                  "deferred). Ask it before a design decision you are unsure of, and when two attempts at the same problem failed.\n").encode()
+    if agent == "codex" and not any(x in ("--yolo", "--dangerously-bypass-approvals-and-sandbox") or "danger-full-access" in x for x in agent_args):
+        claim["no_commit"] = True  # Codex's sandbox keeps .git read-only, even with --add-dir .git (paperclip, 14.12.2026)
     if claim.get("no_commit"):
         task += b"Do not commit: leave your changes uncommitted, the orchestrator commits them (COMMIT: none).\n"
     b64, d = base64.b64encode(task).decode(), shlex.quote(a.dir)
@@ -2699,7 +2701,14 @@ def watch_events(rex, runs, memo, now):
             continue
         rec = rex.status(b)
         state, age = rec.get("state", "none"), now - (r.get("t0") if isinstance(r.get("t0"), (int, float)) else now)
-        if state == "working":
+        if state != "none":
+            m.pop("none", None)
+        if state == "none" and m["seen"]:
+            # it reported before and now reports nothing: its program ended and left the shell (a network drop, 14.12.2026)
+            if now - m.setdefault("none", now) >= LOST_AFTER:
+                out.append((f"lost:{b}:{m['t0']}", f"worker {name} no longer reports a status: its program has probably ended. "
+                                                   f"`rex-crew screen {b}` shows the pane, `rex-crew collect {name}` what it left"))
+        elif state == "working":
             m.update(seen=True, idle=0, gone=0)
         elif state == "gone":
             m["gone"] += 1
@@ -2743,6 +2752,8 @@ def watch_events(rex, runs, memo, now):
     return out
 
 
+LOST_AFTER = 120  # seconds without a status from a worker that reported before (a Rex restart brings it back sooner)
+DOWN_AFTER = 300  # seconds a host may not answer before watch says so
 DECIDE_EVERY = 60  # seconds between looks for open decisions: each look opens a throwaway tab on the host
 
 
@@ -2870,6 +2881,57 @@ def watch_state(rex, a, **fields):
         pass  # a watch that cannot write its state still watches
 
 
+SELF = os.path.realpath(__file__)
+
+
+def self_sig():
+    """This script's file as it is on disk now: a changed one is a new rex-crew."""
+    try:
+        st = os.stat(SELF)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def restart_watch(rex, carry):
+    """Run this watch again from the new file on disk, same pid and arguments, with CARRY (what it has told and seen)
+    handed over in a file next to the ledger. Returns only when the new file cannot be run.
+    shortcut: follows only an update in place (git pull); `/plugin update` installs to a new directory and the old
+    watch keeps running the old version until it is restarted."""
+    try:
+        with open(SELF, encoding="utf-8") as f:
+            src = f.read()
+        compile(src, SELF, "exec")
+    except (OSError, SyntaxError, ValueError) as e:
+        print(f"rex-crew changed on disk but cannot run ({oneline(str(e), 200)}): watch goes on with {VERSION}", flush=True)
+        return
+    new = re.search(r'^VERSION = "([^"]+)"', src, re.M)
+    p = watch_state_path(rex) + ".carry"
+    try:
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(carry, f)
+        os.environ["REX_CREW_WATCH_CARRY"] = p
+        print(f"rex-crew {VERSION} was replaced by {new.group(1) if new else 'a new version'}: watch restarts itself with it", flush=True)
+        sys.stderr.flush()
+        os.execv(sys.executable, [sys.executable, SELF] + sys.argv[1:])
+    except OSError as e:
+        print(f"watch could not restart itself ({e}): it goes on with {VERSION}", flush=True)
+
+
+def watch_carry_load(rex):
+    """What the watch this one replaced handed over (restart_watch), or None."""
+    p = os.environ.pop("REX_CREW_WATCH_CARRY", "")
+    if not p or p != watch_state_path(rex) + ".carry":
+        return None
+    try:
+        with open(p, encoding="utf-8") as f:
+            c = json.load(f)
+        os.remove(p)
+    except (OSError, ValueError):
+        return None
+    return c if isinstance(c, dict) and all(k in c for k in ("memo", "told", "first", "pos", "looked", "end")) else None
+
+
 def tell_block(block, text):
     """--to: type the news into the orchestrator's pane on this machine's Rex and submit it (no messaging socket needed).
     `send --submit` came with Rex 1.0.2; an older rex sends the text and presses Enter after it."""
@@ -2894,10 +2956,11 @@ def cmd_watch(rex, a):
     and runs until it is stopped (or --timeout, --until-idle). However it stops, it says so in that session: a watch that
     ended in silence left workers standing unnoticed (paperclip, 11.12.2026)."""
     def stop_on_signal(sig, _):
+        a.stopping = True
         die(f"stopped by signal {signal.Signals(sig).name}", EXIT["error"])
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stop_on_signal)
-    a.tell = None
+    a.tell, a.stopping = None, False
     watch_state(rex, a, pid=os.getpid(), started=time.time(), beat=time.time(), target=a.to or "socket", ended=None, reason="")
     code, why = 0, ""
     try:
@@ -2964,6 +3027,11 @@ def watch_loop(rex, a):
     memo, told, first, end = {}, set(), {}, (time.time() + a.timeout) if a.timeout else float("inf")
     a.tell = (lambda text: tell_block(a.to, text)) if a.to else (lambda text: notify(sock, text))
     pos, looked, missed = {}, False, None
+    c = watch_carry_load(rex)
+    if c:  # this watch replaced itself with a new rex-crew: what it told stays told
+        memo, told, first, pos, looked, end = c["memo"], set(c["told"]), c["first"], c["pos"], c["looked"], c["end"]
+        missed = [tuple(x) for x in c["missed"]] if c.get("missed") is not None else None
+    sig, where = self_sig(), rex.host or "this machine"
     print(f"watching {len(mine(rex))} worker(s); messages go to {a.to or sock}", flush=True)
     while True:
         runs, now = mine(rex), time.time()
@@ -2971,13 +3039,33 @@ def watch_loop(rex, a):
         if not runs and not stay:
             print("no open workers left in this session: watch ends", flush=True)
             return
-        lines = []
-        if a.continue_after_limit:
-            lines += continue_after_limit(rex, runs, memo, now)
-        events = watch_events(rex, runs, memo, now)
-        if now - memo.get("@decide", 0) >= DECIDE_EVERY:
-            memo["@decide"] = now
-            events += decide_events(rex, runs)
+        lines, events = [], []
+        try:
+            up = not runs or rex.panes() is not None
+        except SystemExit:  # the host did not answer in time
+            if getattr(a, "stopping", False):
+                raise
+            up = False
+        if not up:
+            since = memo.setdefault("@down", now)
+            if now - since >= DOWN_AFTER and not memo.get("@downtold"):
+                memo["@downtold"] = True
+                lines.append(f"host {where} has not answered for {fmt_age(now - since)} (since {time.strftime('%H:%M', time.localtime(since))}): "
+                             f"its workers are not watched until it answers again; then watch tells which of them are gone")
+        else:
+            if memo.pop("@down", None) is not None and memo.pop("@downtold", None):
+                lines.append(f"host {where} answers again: news about its workers follows if there is any; `rex-crew status` shows them all")
+            try:
+                if a.continue_after_limit:
+                    lines += continue_after_limit(rex, runs, memo, now)
+                events = watch_events(rex, runs, memo, now)
+                if now - memo.get("@decide", 0) >= DECIDE_EVERY:
+                    memo["@decide"] = now
+                    events += decide_events(rex, runs)
+            except SystemExit:
+                if getattr(a, "stopping", False):
+                    raise
+                # the host stopped answering during this look: the next look tries again
         for key, line in events:
             if key in told:
                 continue
@@ -3006,6 +3094,9 @@ def watch_loop(rex, a):
             print(text, flush=True)
         if time.time() >= end:
             die(f"--timeout {a.timeout}s is over; workers still open: " + (", ".join(r["name"] for r in mine(rex)) or "none"), EXIT["timeout"])
+        if self_sig() != sig:  # `git pull` brought a new rex-crew: no need to stop watch (and alarm) for it
+            restart_watch(rex, {"memo": memo, "told": sorted(told), "first": first, "pos": pos, "looked": looked, "end": end, "missed": missed})
+            sig = self_sig()  # the new file cannot run: go on with this one
         time.sleep(a.interval)
 
 
@@ -3037,6 +3128,8 @@ def cmd_status(rex, a):
     notes = notes_of(rex, [e for e in entries.values() if not a.block or e["block"] == a.block])
     for b in panes:
         if a.block and b.get("block_id") != a.block:
+            continue
+        if b.get("label") == "crew-sh" and not a.block:  # rex-crew's own throwaway tab (Rex.sh), never a worker
             continue
         rec = rex.status(b["block_id"])
         if not rec and not a.all and not a.block:
