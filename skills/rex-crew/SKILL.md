@@ -313,6 +313,7 @@ commands (`filter.lfs.*` is not reported): look at `git config --local --list`. 
 "$here/rex-crew" deny BLOCK                                  # Escape; then `send` what to do instead
 "$here/rex-crew" send BLOCK "Use the staging database."      # at its prompt: typed now; working: Claude reads it after its next tool call
 # BLOCK may also be the worker's name (newest run of this session), for send, approve, answer, deny, screen, status and close
+"$here/rex-crew" send 'rspiel-*' "Your assumption fits."     # a quoted name pattern: the same message to every open worker it matches
 "$here/rex-crew" collect --policy policy.json               # then wait again: verify and report as before
 ```
 
@@ -320,7 +321,7 @@ commands (`filter.lfs.*` is not reported): look at `git config --local --list`. 
 explicitly takes `--force`). `send` to a worker that reports `working` queues the message (exit 0, `queued:`): a running
 `collect` or `watch` types it when the worker reaches its prompt, all queued messages as one, and the worker goes on with
 it as its next turn; with neither running it waits. A queued message that cannot be typed then stays queued and `collect`
-says so (ATTENTION). A Claude Code worker gets a queued message sooner: rex-crew starts it with two hooks (merged into its
+says so (ATTENTION); one for a worker whose pane has been closed meanwhile is dropped and said once. A Claude Code worker gets a queued message sooner: rex-crew starts it with two hooks (merged into its
 inline `--settings`; a `--settings` file on the host turns this off), and `send` also puts the message into
 `.rex-crew/inbox-NAME/`. The worker reads it after its next tool call, or at the end of its turn, which it then goes on
 with. What the hooks did not hand over is typed at the prompt as before, never twice. An interactive Codex worker gets the
@@ -375,8 +376,10 @@ Every task now tells the worker to ask this way on purpose: it writes the questi
 `collect` prints that file as the question (`ATTENTION: the worker asks a question ...`, no report reminder), `watch` says the worker
 "asks you a question", and the `send` that answers it removes the file. While it works, a worker may keep one line of progress in
 `.rex-crew/note-NAME`: `status` shows it as `note: ...` (`worker_note` in `--json`); it wakes nobody.
-A worker that can go on under an assumption does not stop for a decision: it writes the question, its assumption and the
-other choices to `.rex-crew/decide-NAME.md` and keeps working. `watch` looks for such files once a minute (one host call for
+A worker that can go on under an assumption does not stop for a decision. Most it takes itself and names in OPEN; only a
+choice the task leaves open that is costly to undo or changes what others rely on (stored data, an interface, security,
+scope) it also writes, with its assumption and the other choices, to `.rex-crew/decide-NAME.md`, and keeps working.
+`--decisions report` (plan key `decisions`) turns the file off: every such decision goes only into the report's OPEN. `watch` looks for such files once a minute (one host call for
 all workers) and says "wants a decision but keeps working"; `status` shows `decision open: ...` (the whole text with `BLOCK`
 or `--full`, `worker_decision` in `--json`). Your `send` reaches the worker mid-turn through its inbox, and removes the file
 (any message counts as the answer). A decision still open when the turn ends comes back from `collect` under ATTENTION.
@@ -430,7 +433,7 @@ Bug reports: `rex-crew --version`, and `touch ~/.local/state/rex-crew/debug.log`
 1. **One `run` per task, written as a file:** what done means and how to check it. The worker cannot see your conversation.
 2. **Read facts before prose:** `verify` and `git` come from the host, the report from the worker.
 3. **Never pass `--dangerously-skip-permissions` or `bypassPermissions`.** Use `acceptEdits` plus a policy.
-4. **One worker per directory at a time** (a symlinked DIR and its real path count as one; a worker in state `error` holds its directory until `close` or its pane is really gone). A second `checkout` of an existing NAME is refused with the path of the first; a failed `--copy` removes its new worktree and branch. Give parallel workers their own checkout (`fanout` does it) and `--copy` the generated files they need.
+4. **One worker per directory at a time** (a symlinked DIR and its real path count as one; a worker in state `error` holds its directory until `close` or its pane is really gone); `start --replace-done` closes a worker in DIR whose turn is over (done, at its prompt, nothing queued), e.g. a builder before its reviewer, and never one still working. A second `checkout` of an existing NAME is refused with the path of the first; a failed `--copy` removes its new worktree and branch. Give parallel workers their own checkout (`fanout` does it) and `--copy` the generated files they need.
 5. **Paths are the host's, and absolute.** `$HOME` and `~` are not expanded in `DIR`.
 6. **Never type into your own pane.** `send`, `approve`, `deny` and `close` refuse `$REX_BLOCK`.
 7. **Your context is the expensive part.** Ask an `explorer` instead of reading code; read results with `--brief`; open a full report only when it is unclean.
@@ -441,7 +444,9 @@ Bug reports: `rex-crew --version`, and `touch ~/.local/state/rex-crew/debug.log`
 
 **Prefer `--codex-exec`** (plan key `codex_exec`): the worker runs `codex exec` instead of the interactive CLI. No startup dialogs, no screen to read, no prompts; its final message is saved as the report and its exit status ends the turn (non-zero comes back under ATTENTION). It takes no messages afterwards: a follow-up is a new worker. In a real run it needed a third of the tokens of the interactive CLI for the same question.
 
-Every Codex worker starts with `--no-daemon` (a shared daemon with other feature settings showed a dialog, and on one host the sign-in screen), `--disable hooks` (unless `--codex-hooks` asks for them, or the inbox hooks run: see `send`), and a sandbox instead of approval prompts: `-s workspace-write` (`-s read-only` for a read-only role with `--codex-exec`), and in the interactive mode `-a never`, so a command the sandbox refuses fails back to Codex instead of waiting for a person nobody sees. Your own `-s`, `-a`, `--enable`/`--disable` or `--yolo` after `--` replace these. The worktree sandbox blocks the network and writes outside DIR: give `-- -s danger-full-access` only when the user decided so. The sandbox also keeps `.git` read-only, even with `--add-dir .git`: a Codex worker cannot commit. Its task says so
+Every Codex worker starts with `--no-daemon` (a shared daemon with other feature settings showed a dialog, and on one host the sign-in screen), `--disable hooks` (unless `--codex-hooks` asks for them, or the inbox hooks run: see `send`), and a sandbox instead of approval prompts: `-s workspace-write` (`-s read-only` for a read-only role with `--codex-exec`), and in the interactive mode `-a never`, so a command the sandbox refuses fails back to Codex instead of waiting for a person nobody sees. Your own `-s`, `-a`, `--enable`/`--disable` or `--yolo` after `--` replace these. The worktree sandbox blocks the network and writes outside DIR: give `-- -s danger-full-access` only when the user decided so. Network alone (a test database on localhost):
+`-- -c sandbox_workspace_write.network_access=true`. A headless browser (Chromium needs Mach ports on macOS) does not run in
+the sandbox at all: `-s danger-full-access`, or take screenshots and browser tests outside the worker. The sandbox also keeps `.git` read-only, even with `--add-dir .git`: a Codex worker cannot commit. Its task says so
 ("Do not commit", as with `--no-commit`), and `collect` does not flag its uncommitted changes: commit them yourself.
 
 The interactive mode, when you need it (`send` follow-ups):

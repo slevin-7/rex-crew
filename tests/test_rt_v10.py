@@ -50,7 +50,7 @@ class WatchFeedback(test_rt_watch.Watch):
              mock.patch.object(self.mod.os, "execv", lambda exe, argv: execd.append(argv) or (_ for _ in ()).throw(SystemExit(0))):
             self.watch("--timeout", "300")
         self.assertEqual(len(execd), 1, execd)
-        self.assertEqual(execd[0][1], self.mod.SELF)
+        self.assertEqual(execd[0][1], self.mod.SCRIPT_FILE)
         # (a real execv never returns, so cmd_watch's goodbye does not run; the stand-in here has to leave by SystemExit)
         carry = os.environ.pop("REX_CREW_WATCH_CARRY")
         with open(carry) as f:

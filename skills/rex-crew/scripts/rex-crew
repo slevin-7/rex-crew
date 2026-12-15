@@ -33,15 +33,32 @@ work at all (no access, a broken tool); blocked means only the user can decide (
 Rules: do not rename the Rex session, do not push, run one shell command per call.
 If only the user can decide something, do not guess and do not ask in a dialog: write the question, and the choices one
 per line, to `{ask}`, then end your turn. The answer comes as your next message.
-If a decision is open but you can go on under a sensible assumption, do not stop: write the question, your assumption and
-the other choices to `{decide}`, and keep working on that assumption. The answer may arrive as a message while you work;
-then follow it and undo what it rules out. Name in OPEN what you decided on your own.
-While you work, you may keep one line of progress in `{note}` (overwrite it each time, e.g. "tests run, 3 of 5 green").
+{decide_rule}While you work, you may keep one line of progress in `{note}` (overwrite it each time, e.g. "tests run, 3 of 5 green").
 It shows in `rex-crew status`; nobody is woken by it.
 Plain read commands such as `git status`, `git log`, `git diff`, `git show`, `grep -n PATTERN FILE`, `sed -n A,Bp FILE`, `ls` and `cat`
 usually pass without waiting. Wrapped in `sh -c '...'`, with `<( )`, `$( )` or backticks, behind an env prefix
 (`VAR=x cmd`) or with a redirect other than `2>&1`, even a harmless read waits for a human: write it plainly instead.
 """
+
+# 15.12.2026 (paperclip): Codex wrote a decision file in nearly every run, 31 in a morning, mostly answered "your assumption fits"
+DECIDE_TELL = """If a decision is open but you can go on under a sensible assumption, do not stop. Most such choices are yours: decide
+and name them in OPEN. Only when the task does not settle a choice that is costly to undo or changes what others rely on
+(stored data, an interface, security, the scope of the task), also write the question, your assumption and the other
+choices to `{decide}`, and keep working on that assumption. The answer may arrive as a message while you work; then follow
+it and undo what it rules out.
+"""
+DECIDE_REPORT = """If a decision is open, do not stop and do not ask: decide under a sensible assumption, keep working, and name each
+such decision with its reason in OPEN.
+"""
+DECISIONS = ("tell", "report")
+
+
+def protocol(exec_mode, name, decisions=None):
+    """The report protocol for worker NAME; decisions "report": open decisions go only into the report, nobody is told."""
+    return (REPORT_PROTOCOL_EXEC if exec_mode else REPORT_PROTOCOL).format(
+        report=f".rex-crew/report-{name}.md", ask=f".rex-crew/ask-{name}.md", note=f".rex-crew/note-{name}",
+        decide_rule=DECIDE_REPORT if decisions == "report" else DECIDE_TELL.format(decide=f".rex-crew/decide-{name}.md"))
+
 
 REPORT_PROTOCOL_EXEC = REPORT_PROTOCOL.replace(
     "When you are finished, or cannot continue, write the file `{report}` as your very last action:",
@@ -1523,6 +1540,14 @@ def start(rex, a, agent_args):
         if rex.status(r["block"]).get("state") == "gone" and rex.status(r["block"]).get("state") == "gone" and rex.alive(r["block"]) is False:
             r["state"] = "gone"
             ledger_update(r)
+    if getattr(a, "replace_done", False):  # a reviewer after its builder (paperclip, 15.12.2026): only a worker whose turn is over
+        for r in [r for r in mine(rex) if same(r) and r.get("block")]:
+            st = rex.status(r["block"]).get("state")
+            over = st in ("done", "idle") or (not st and agent_of(r) == "codex" and codex_at_prompt(rex.screen(r["block"], 16)))
+            if over and not queue_read(r):
+                cmd_close(rex, argparse.Namespace(block=r["block"], force=False))
+                print(f"closed {r['name']} ({r['block']}): its turn was over and {a.name} takes its directory (--replace-done); "
+                      f"its report stays in {r['dir']}/.rex-crew/")
     # Check and claim under one lock: two starts at the same moment must not both pass. A claim that never
     # became a worker (the start died half way) stops counting after a while.
     with ledger_lock():
@@ -1531,14 +1556,15 @@ def start(rex, a, agent_args):
         if getattr(a, "read_only", False):  # readers change nothing: several may share a directory, never with a writer
             busy = [r for r in busy if not r.get("read_only")]
         if busy:
-            die(f"{a.dir} already has a live worker ({busy[0]['name']}): one worker per directory; use `checkout`", USAGE)
+            die(f"{a.dir} already has a live worker ({busy[0]['name']}): one worker per directory; use `checkout`, "
+                f"or add --replace-done to close it once its turn is over", USAGE)
         claim = {"id": f"{int(time.time())}-{a.name}-{os.urandom(3).hex()}", "name": a.name, "dir": a.dir, "real": real,
                  "host": rex.host or "", "session": rex.session, "block": "", "state": "starting", "t0": time.time(),
                  "verify": a.verify, "verify_timeout": a.verify_timeout, "trust": a.trust, "keep": a.keep,  # what 'strays --adopt' needs
                  "agent": agent, "codex_hooks": hooks, "started": time.strftime("%Y-%m-%d %H:%M"),
                  "codex_exec": agent == "codex" and bool(getattr(a, "codex_exec", False)),
                  "role": getattr(a, "role", None), "read_only": bool(getattr(a, "read_only", False)), "budget": budget,
-                 "no_commit": bool(getattr(a, "no_commit", False)), "effort": getattr(a, "effort", None),
+                 "no_commit": bool(getattr(a, "no_commit", False)), "decisions": getattr(a, "decisions", None), "effort": getattr(a, "effort", None),
                  "agent_args": own_args, "advisor": getattr(a, "advisor", None), "subagent_model": getattr(a, "subagent_model", None),
                  "preamble": getattr(a, "preamble_path", None) or (os.path.abspath(os.path.expanduser(a.preamble)) if getattr(a, "preamble", None) else None),
                  "plan_first": bool(getattr(a, "plan_first", False)), "verify_rounds": getattr(a, "verify_rounds", 2),
@@ -1556,8 +1582,7 @@ def start(rex, a, agent_args):
 def launch(rex, a, agent_args, task, claim):
     agent = claim["agent"]
     exec_mode = agent == "codex" and bool(getattr(a, "codex_exec", False))
-    task += (REPORT_PROTOCOL_EXEC if exec_mode else REPORT_PROTOCOL).format(report=f".rex-crew/report-{a.name}.md", ask=f".rex-crew/ask-{a.name}.md",
-                                                                       note=f".rex-crew/note-{a.name}", decide=f".rex-crew/decide-{a.name}.md").encode()
+    task += protocol(exec_mode, a.name, claim.get("decisions")).encode()
     if claim.get("plan_first"):
         task += PLAN_FIRST.encode()
     if claim.get("advisor") and agent == "claude":  # offered as a deferred tool, it went unused in every run we checked (09.12.2026)
@@ -2158,8 +2183,8 @@ def collect(rex, policy, timeout, only=None, rid=None, brief=False, as_json=Fals
                                             f"Answer with `rex-crew send {r['name']} TEXT`, then collect again")
                 note = r.pop("queue_note", None)
                 if note is not None or queue_read(r):
-                    res["attention"].append(f"a message queued with `send` was not typed ({oneline(note or 'not tried', 120)}); "
-                                            f"it stays queued: look with `rex-crew screen {r['name']}`")
+                    res["attention"].append(f"a message queued with `send` was not typed ({oneline(note or 'not tried', 120)})"
+                                            + (f"; it stays queued: look with `rex-crew screen {r['name']}`" if queue_read(r) else ""))
                 if res.get("attention"):  # decided before anything is printed: show() must say what counts
                     r["state"] = res["state"] = "unclean"
                 if not r.get("keep") and not res.get("attention"):  # an unclean worker keeps its pane: screen, then send
@@ -2425,9 +2450,16 @@ def deliver_queued(rex, run):
         clear_ask(rex, run)
         return True, ""
     except SystemExit:
+        why = LAST_DIE[0] if LAST_DIE else "not typed"
+        try:
+            gone = rex.alive(run["block"]) is False
+        except SystemExit:
+            gone = False
+        if gone:  # closed meanwhile (paperclip, 15.12.2026: tried again at every look): nobody will read it
+            return False, f"the worker's pane is gone, so the queued message was dropped ({oneline(why, 80)})"
         with ledger_lock():
             queue_write(run, q + queue_read(run))
-        return False, LAST_DIE[0] if LAST_DIE else "not typed"
+        return False, why
 
 
 INBOX_NOTE = "[rex-crew] A message from your orchestrator arrived while you worked. Take it into account now:\n"
@@ -2735,7 +2767,7 @@ def watch_events(rex, runs, memo, now):
                     m["ask"] = "@@ASK" in o
                 ends = (f" at the usage limit ({p[1]})" if p else
                         " and asks you a question (it waits for your answer)" if m.get("ask") else
-                        f" and a message queued with `send` was not typed ({oneline(why, 100)})" if queue_read(r) else
+                        f" and a message queued with `send` was not typed ({oneline(why, 100)})" if why or queue_read(r) else
                         " and its last words end with a question (it may wait for you)" if asks(scr) else "")
                 out.append((f"done:{b}:{m['t0']}", f"worker {name} finished its turn{ends}: `rex-crew collect {name}`"))
         elif state == "blocked":
@@ -2881,13 +2913,13 @@ def watch_state(rex, a, **fields):
         pass  # a watch that cannot write its state still watches
 
 
-SELF = os.path.realpath(__file__)
+SCRIPT_FILE = os.path.realpath(__file__)
 
 
 def self_sig():
     """This script's file as it is on disk now: a changed one is a new rex-crew."""
     try:
-        st = os.stat(SELF)
+        st = os.stat(SCRIPT_FILE)
         return (st.st_mtime_ns, st.st_size)
     except OSError:
         return None
@@ -2899,9 +2931,9 @@ def restart_watch(rex, carry):
     shortcut: follows only an update in place (git pull); `/plugin update` installs to a new directory and the old
     watch keeps running the old version until it is restarted."""
     try:
-        with open(SELF, encoding="utf-8") as f:
+        with open(SCRIPT_FILE, encoding="utf-8") as f:
             src = f.read()
-        compile(src, SELF, "exec")
+        compile(src, SCRIPT_FILE, "exec")
     except (OSError, SyntaxError, ValueError) as e:
         print(f"rex-crew changed on disk but cannot run ({oneline(str(e), 200)}): watch goes on with {VERSION}", flush=True)
         return
@@ -2913,7 +2945,7 @@ def restart_watch(rex, carry):
         os.environ["REX_CREW_WATCH_CARRY"] = p
         print(f"rex-crew {VERSION} was replaced by {new.group(1) if new else 'a new version'}: watch restarts itself with it", flush=True)
         sys.stderr.flush()
-        os.execv(sys.executable, [sys.executable, SELF] + sys.argv[1:])
+        os.execv(sys.executable, [sys.executable, SCRIPT_FILE] + sys.argv[1:])
     except OSError as e:
         print(f"watch could not restart itself ({e}): it goes on with {VERSION}", flush=True)
 
@@ -3286,7 +3318,7 @@ def cmd_session(rex, a):
 # ---- fanout and integrate ----------------------------------------------------------------------------
 
 PLAN_KEYS = {"repo", "base", "copy", "agent", "agent_args", "claude_args", "codex_hooks", "verify", "verify_timeout", "trust", "preamble", "workers",
-             "subagent_model", "advisor", "role", "budget", "codex_exec"}
+             "subagent_model", "advisor", "role", "budget", "codex_exec", "decisions"}
 WORKER_KEYS = ("name", "task", "task_file", "agent", "agent_args", "role", "budget", "after", "files")
 
 def load_plan(path):
@@ -3326,6 +3358,8 @@ def load_plan(path):
         bad('"agent_args" (or "claude_args") must be a list of strings, one per argument')
     if not isinstance(p.setdefault("codex_exec", False), bool):
         bad('"codex_exec" must be true or false')
+    if p.setdefault("decisions", None) not in (None, *DECISIONS):
+        bad('"decisions" must be "tell" or "report" (or left out: tell)')
     if p.setdefault("codex_hooks", None) not in (None, *CODEX_HOOKS):
         bad('"codex_hooks" must be "skip" or "trust" (or left out: a person decides)')
     for k in ("subagent_model", "advisor", "role", "budget"):
@@ -3493,7 +3527,7 @@ def cmd_fanout(rex, a):
                                     preamble_path=(os.path.abspath(os.path.expanduser(a.preamble)) if a.preamble else plan.get("preamble_path")),
                                     agent=w["agent"], codex_hooks=plan["codex_hooks"] if w["agent"] == "codex" else None,
                                     subagent_model=plan["subagent_model"], advisor=plan["advisor"] if w["agent"] == "claude" else None,
-                                    role=w["role"], budget=w["budget"], codex_exec=plan["codex_exec"])
+                                    role=w["role"], budget=w["budget"], codex_exec=plan["codex_exec"], decisions=plan["decisions"])
             runs.append(start(rex, ns, w["agent_args"]))
     except BaseException as e:  # die() raises SystemExit; Ctrl-C too: leave nothing behind
         fanout_undo(rex, repo, made, runs, inflight)
@@ -3815,6 +3849,28 @@ def block_of_name(rex, target):
     return named[-1]["block"] if named else target
 
 
+def send_many(rex, a):
+    """`send 'rspiel-0*' TEXT`: the same message to each open worker of this session whose name matches the shell pattern,
+    one after another; one that cannot take it does not stop the others. Exit: the first failure's code, else 0."""
+    import fnmatch
+    names = sorted({r["name"] for r in mine(rex, LIVE) if r["block"] and fnmatch.fnmatchcase(r["name"], a.block)})
+    if not names:
+        die(f"no open worker in this session has a name matching {a.block!r} (see `rex-crew runs`)", USAGE)
+    failed, code = [], 0
+    for n in names:
+        b = argparse.Namespace(**vars(a))
+        b.block = block_of_name(rex, n)
+        print(f"{n}:", flush=True)
+        try:
+            cmd_send(rex, b)
+        except SystemExit as e:
+            failed.append(n)
+            code = code or (e.code if isinstance(e.code, int) else 1)
+    print(f"sent to {len(names) - len(failed)} of {len(names)} worker(s)" + (f"; not to {', '.join(failed)} (why: above)" if failed else ""))
+    if code:
+        sys.exit(code)
+
+
 def own_session():
     """The session of the Rex pane this runs in. Rex servers from preview.23 on set only REX_BLOCK in new terminals, no
     REX_SESSION; `rex whoami` names the session that holds REX_BLOCK. None outside a Rex pane or when rex cannot say."""
@@ -3899,6 +3955,10 @@ def main():
         q.add_argument("--verify-rounds", type=int, default=2, metavar="N", help="a failed --verify goes back to the worker with its output, "
                        "at most N times (default 2), before the result counts as unclean; a turn that ended without the report is "
                        "reminded once. 0 = neither")
+        q.add_argument("--replace-done", action="store_true", help="close a worker of this session in DIR whose turn is over "
+                       "(done, at its prompt, nothing queued for it) instead of refusing; one still working is never closed")
+        q.add_argument("--decisions", choices=DECISIONS, help="tell (default): a worker that goes on under its own assumption on a "
+                       "weighty choice writes it to a decision file, and watch tells you; report: such decisions go only into the report's OPEN")
         q.add_argument("--no-commit", action="store_true", help="the planner commits: the worker is told not to, and uncommitted changes are not unclean")
         q.add_argument("--preamble", metavar="FILE", help="standing instructions appended to the task (before the report protocol)")
         q.add_argument("--agent", choices=AGENTS, default=None, help="which agent the worker is: claude (Claude Code, default) or codex (Codex CLI)")
@@ -3947,7 +4007,7 @@ def main():
     sh.add_argument("command", nargs="+", help="shell words, run as one command line"); sh.set_defaults(fn=cmd_sh)
     se = sub.add_parser("send", help="send a message; to a working worker it is queued and typed at its next prompt (by collect or watch); refused while a dialog waits")
     se.add_argument("--force", action="store_true", help="act on a pane rex-crew did not start (only one the user named explicitly)")
-    se.add_argument("block", help="the worker's pane id or name"); se.add_argument("text", nargs="+", help="the message"); se.set_defaults(fn=cmd_send)
+    se.add_argument("block", help="the worker's pane id or name, or a name pattern such as 'review-*' (quoted) for every open worker it matches"); se.add_argument("text", nargs="+", help="the message"); se.set_defaults(fn=cmd_send)
     ap = sub.add_parser("approve", help="one-time Yes to the open permission prompt")
     ap.add_argument("block"); ap.add_argument("--force", action="store_true", help="act on a pane rex-crew did not start (only one the user named explicitly)"); ap.add_argument("--match", help="approve only if the open prompt matches this regex (else exit 2: it needs you)"); ap.set_defaults(fn=cmd_approve)
     an = sub.add_parser("answer", help="answer a worker's question: an option number, or free text")
@@ -4038,6 +4098,8 @@ def main():
     if not session and a.cmd not in ("session", "runs", "roles"):
         die("no session: pass -s, set REX_CREW_SESSION, or run `rex-crew -S HOST session LABEL`", USAGE)
     rex = Rex(a.host, session, a.float)
+    if a.cmd == "send" and re.search(r"[*?\[]", a.block or ""):
+        return send_many(rex, a)
     if getattr(a, "block", None):
         a.block = block_of_name(rex, a.block)
     a.fn(rex, a)
