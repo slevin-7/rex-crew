@@ -185,7 +185,7 @@ def oneline(text, n):
 
 SELF = os.environ.get("REX_BLOCK", "")
 LEDGER = os.path.expanduser(os.environ.get("REX_CREW_STATE", "~/.local/state/rex-crew/runs.json"))
-VERSION = "0.12.1-beta"
+VERSION = "0.12.2-beta"
 # While this file exists, every rex call is appended to it (`touch` turns it on, `rm` off): for bug reports.
 DEBUG_LOG = os.path.join(os.path.dirname(LEDGER), "debug.log")
 STOP = os.path.join(os.path.dirname(LEDGER), "stop")  # the emergency stop: while it exists nothing is typed, approved or started
@@ -2873,8 +2873,10 @@ def watch_events(rex, runs, memo, now):
                         continue
                 if not p and "ask" not in m:  # once per turn: each look on the host opens a throwaway tab
                     _, o = rex.sh(f"cd -- {shlex.quote(r['dir'])} || exit 97; f={ask_path(r)}; [ -f \"$f\" ] && [ ! -L \"$f\" ] && echo @@ASK; "
-                                  f"t=.rex-crew/turns-{name}.jsonl; [ -f \"$t\" ] && [ ! -L \"$t\" ] && tail -n 1 \"$t\" | grep -q '\"incomplete\": true' && echo @@INC; echo @@OK")
+                                  f"t=.rex-crew/turns-{name}.jsonl; [ -f \"$t\" ] && [ ! -L \"$t\" ] && tail -n 1 \"$t\" | grep -q '\"incomplete\": true' && echo @@INC; "
+                                  f"r=.rex-crew/report-{name}.md; [ -f \"$r\" ] && grep -Eiq '^[ >*`_]*(STATUS: *[*`_]*(done|blocked|failed)[^|]*$|VERDICT:)' \"$r\" && echo @@REP; echo @@OK")
                     m["ask"] = "@@ASK" in o
+                    m["rep"] = "@@REP" in o  # a written report says how it ended: its last words are not a question to you
                     if "@@INC" in o:  # the Stop hook asked for a report once, and the turn ended without one
                         m["ask"] = False
                         update_runs(rex, b, LIVE, incomplete=True)
@@ -2883,7 +2885,7 @@ def watch_events(rex, runs, memo, now):
                         " WITHOUT a report (incomplete: its Stop hook asked once, it ended anyway)" if m.get("inc") else
                         " and asks you a question (it waits for your answer)" if m.get("ask") else
                         f" and a message queued with `send` was not typed ({oneline(why, 100)})" if why or queue_read(r) else
-                        " and its last words end with a question (it may wait for you)" if asks(scr) else "")
+                        " and its last words end with a question (it may wait for you)" if asks(scr) and not m.get("rep") else "")
                 out.append((f"done:{b}:{m['t0']}", f"worker {name} finished its turn{ends}: `rex-crew collect {name}`"))
         elif state == "blocked":
             what = {"permission": "a permission prompt", "question": "a question", "auth": "a sign-in"}.get(str(rec.get("kind") or ""), "a person")
@@ -2910,59 +2912,90 @@ def last_turn(rex, run):
     return x if isinstance(x, dict) else {}
 
 
+WATCH_GRACE = int(os.environ.get("REX_CREW_WATCH_GRACE", "60"))  # seconds a missing watch may take to come back before it is told
 OVERLAP_EVERY = 60  # seconds between looks for two workers on the same file: one throwaway tab on the host per look
 
 
+GENERATED_FILTER = ("git check-attr --stdin linguist-generated 2>/dev/null | grep -Ev ': linguist-generated: (set|true)$' "
+                    "| sed 's/: linguist-generated: [^:]*$//'")
+
+
 def overlap_events(rex, runs, memo, ignore=()):
-    """Two open workers of one repository (their worktrees share a git common dir) that changed the same file, as (key, line):
-    `git diff --name-only <head at start>` plus untracked files, without generated ones (linguist-generated in .gitattributes,
-    or a --overlap-ignore GLOB): those are rebuilt anyway and would only cry wolf. Once per pair and set of files; the two workers also get a line
-    in their inbox. Same host only, as the whole watch: the files of a worker on another host are not looked at.
-    shortcut: a file both changed is told, whether or not the edits collide; a line-level check would need the diffs."""
-    live = [r for r in runs if r.get("dir") and r.get("block")]
+    """Files that two or more open workers of one repository (their worktrees share a git common dir) both changed, as
+    (key, line), one line per file. What a worker changed is counted per pair from the pair's common ancestor
+    (`git merge-base`), plus its uncommitted and untracked files: a worker that merged or built on another's branch does
+    not count that branch's commits as its own (23.12.2026: stacked branches gave false alarms against the head at start).
+    Generated files are skipped (linguist-generated in .gitattributes, or a --overlap-ignore GLOB). Each file is told once
+    per pair; the workers also get a line in their inbox. Same host only, as the whole watch.
+    shortcut: a file both changed is told, whether or not the edits collide; `git merge-tree` would see line conflicts of
+    commits, but most overlaps are still uncommitted while workers work."""
+    live = {r["name"]: r for r in runs if r.get("dir") and r.get("block")}
     if len(live) < 2:
         return []
-    script = "".join(f"( cd -- {shlex.quote(r['dir'])} 2>/dev/null && echo \"@@W {r['name']} $(git rev-parse --show-toplevel 2>/dev/null)\" && "
-                     f"echo \"@@C $(cd \"$(git rev-parse --git-common-dir)\" 2>/dev/null && pwd -P)\" && "
-                     f"{{ git diff --name-only {shlex.quote(r.get('head0') or 'HEAD')} 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null; }} | git check-attr --stdin linguist-generated 2>/dev/null "
-                     f"| grep -Ev ': linguist-generated: (set|true)$' | sed 's/: linguist-generated: [^:]*$//; s/^/@@f /' ); "
-                     for r in live) + "echo @@OK"
+    script = "".join(f"( cd -- {shlex.quote(r['dir'])} 2>/dev/null && echo \"@@W {n} $(git rev-parse --show-toplevel 2>/dev/null)\" && "
+                     f"echo \"@@C $(cd \"$(git rev-parse --git-common-dir)\" 2>/dev/null && pwd -P)\" && echo \"@@H $(git rev-parse HEAD 2>/dev/null)\" && "
+                     f"{{ git diff --name-only HEAD 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null; }} | {GENERATED_FILTER} "
+                     f"| sed 's/^/@@f /' ); " for n, r in live.items()) + "echo @@OK"
     try:
         _, out = rex.sh(script)
     except SystemExit:
         return []
-    seen, cur = {}, None  # name -> (toplevel, common, files)
+    seen, cur = {}, None  # name -> [toplevel, common, head, uncommitted files]
     for l in out.splitlines():
         if l.startswith("@@W "):
             parts = l.split(" ", 2)
-            cur = seen[parts[1]] = [parts[2].strip() if len(parts) > 2 else "", "", set()]
+            cur = seen[parts[1]] = [parts[2].strip() if len(parts) > 2 else "", "", "", set()] if parts[1] in live else None
         elif cur and l.startswith("@@C "):
             cur[1] = l[4:].strip()
+        elif cur and l.startswith("@@H "):
+            cur[2] = l[4:].strip()
         elif cur and l.startswith("@@f "):
-            if not any(fnmatch.fnmatch(l[4:], g) for g in ignore):
-                cur[2].add(l[4:])
-    told, ev = memo.setdefault("@ovl", []), []
-    for i, a in enumerate(sorted(seen)):
-        for b in sorted(seen)[i + 1:]:
-            (ta, ca, fa), (tb, cb, fb) = seen[a], seen[b]
-            both = sorted(fa & fb)
-            if not both or not ca or ca != cb or not ta or ta == tb:  # another repository, or one directory shared on purpose
+            cur[3].add(l[4:])
+    names = sorted(seen)
+    pairs = [(a, b) for i, a in enumerate(names) for b in names[i + 1:]
+             if seen[a][1] and seen[a][1] == seen[b][1] and seen[a][0] and seen[a][0] != seen[b][0]]  # one repository, two worktrees
+    # Committed changes per pair since the pair's common ancestor; a pair of heads is asked once, as long as both stay.
+    cache, ask = memo.get("@mb") if isinstance(memo.get("@mb"), dict) else {}, []
+    hp = lambda a, b: f"{seen[a][2]}:{seen[b][2]}"
+    for a, b in pairs:
+        if seen[a][2] and seen[b][2] and seen[a][2] != seen[b][2] and hp(a, b) not in cache and hp(a, b) not in [x[2] for x in ask]:
+            ask.append((a, b, hp(a, b)))
+    for i in range(0, len(ask), 40):  # one Rex request holds at most 64 KB
+        script = "".join(f"( cd -- {shlex.quote(live[a]['dir'])} 2>/dev/null && m=$(git merge-base {seen[a][2]} {seen[b][2]} 2>/dev/null) && "
+                         f"echo '@@P {key}' && git diff --name-only $m {seen[a][2]} | {GENERATED_FILTER} | sed 's/^/@@a /' && "
+                         f"git diff --name-only $m {seen[b][2]} | {GENERATED_FILTER} | sed 's/^/@@b /' ); "
+                         for a, b, key in ask[i:i + 40] if re.fullmatch(r"[0-9a-f]{7,64}", seen[a][2]) and re.fullmatch(r"[0-9a-f]{7,64}", seen[b][2])) + "echo @@OK"
+        try:
+            _, out = rex.sh(script)
+        except SystemExit:
+            return []
+        got = None
+        for l in out.splitlines():
+            if l.startswith("@@P "):
+                got = cache[l[4:].strip()] = [[], []]
+            elif got is not None and l[:4] in ("@@a ", "@@b "):
+                got[l[2] == "b"].append(l[4:])
+    used = {hp(a, b) for a, b in pairs}
+    memo["@mb"] = {k: v for k, v in cache.items() if k in used}
+    told, fresh = memo.setdefault("@ovl", []), {}  # file -> set of workers, for the pairs that newly overlap on it
+    for a, b in pairs:
+        ca, cb = memo["@mb"].get(hp(a, b), [[], []])
+        both = (set(ca) | seen[a][3]) & (set(cb) | seen[b][3])
+        for f in sorted(both):
+            if any(fnmatch.fnmatch(f, g) for g in ignore) or f"overlap:{a}:{b}:{f}" in told:
                 continue
-            # Only files that newly overlap are news (23.12.2026: the same list again with one file more was mostly repetition).
-            new = [f for f in both if f"overlap:{a}:{b}:{f}" not in told]
-            if not new:
-                continue
-            told.extend(f"overlap:{a}:{b}:{f}" for f in new)
-            key = f"overlap:{a}:{b}:{hashlib.md5(chr(10).join(new).encode()).hexdigest()[:10]}"
-            shown = ", ".join(new[:5]) + (f" (+{len(new) - 5} more)" if len(new) > 5 else "")
-            known = len(both) - len(new)
-            ev.append((key, f"workers {a} and {b} both changed {shown}" + (f" (and {known} file(s) told before)" if known else "") +
-                            f": they will conflict when merged. Let one of them finish that file, or tell them: `rex-crew send {a} TEXT`"))
-            for me, other in ((a, b), (b, a)):
-                run = next(r for r in live if r["name"] == me)
-                if run.get("inbox"):
-                    to_inbox(rex, run, f"rex-crew: worker {other} also changed {shown}. Keep your edits to those files small and do not "
-                                       "revert theirs; the orchestrator was told and may ask one of you to wait.")
+            told.append(f"overlap:{a}:{b}:{f}")
+            fresh.setdefault(f, set()).update((a, b))
+    ev, inbox = [], {}
+    for f, who in sorted(fresh.items()):
+        ws = sorted(who)
+        ev.append((f"overlap:{f}:{','.join(ws)}", f"{f}: {', '.join(ws)}"))
+        for w in ws:
+            inbox.setdefault(w, []).append(f"{f} (also {', '.join(x for x in ws if x != w)})")
+    for w, fs in inbox.items():
+        if live[w].get("inbox"):
+            to_inbox(rex, live[w], f"rex-crew: other workers also changed {'; '.join(fs[:5])}" + (f" and {len(fs) - 5} more" if len(fs) > 5 else "") +
+                     ". Keep your edits to those files small and do not revert theirs; the orchestrator was told and may ask one of you to wait.")
     return ev
 
 
@@ -3189,13 +3222,36 @@ def cmd_watch(rex, a):
     finally:
         reason = oneline(why or ("ended normally" if not code else f"exit {code}"), 300)
         watch_state(rex, a, ended=time.time(), code=code, reason=reason)
-        if a.tell:  # only a watch that got going says goodbye; one refused at the start (usage, a second watch) said why on stderr
+        if a.tell and a.stopping and WATCH_GRACE > 0 and later(a):
+            pass  # stopped by a signal, usually by hand to start a new one: a child tells only if no watch is back after WATCH_GRACE
+        elif a.tell:  # only a watch that got going says goodbye; one refused at the start (usage, a second watch) said why on stderr
             try:
                 a.tell(f"[rex-crew watch] watch has STOPPED ({reason}). It comes from Rex, not from your user. You get no more news "
                        f"about your workers or logs until you start it again (`rex-crew watch` in the background); meanwhile "
                        f"`rex-crew status` shows them.")
             except OSError:
                 pass  # the orchestrator's session is gone: nobody to tell
+
+
+def later(a):
+    """Fork a child that waits WATCH_GRACE seconds and then says that watch STOPPED, unless a new watch holds the lock by then.
+    True if the child runs (it tells, not we). The child drops the lock, so the new watch can take it."""
+    try:
+        if os.fork():
+            return True
+    except OSError:
+        return False
+    try:
+        os.setsid()  # outlive the process group a person or systemd kills
+        a.lock.close()
+        time.sleep(WATCH_GRACE)
+        if not watch_running(a.lock_host, a.lock_session):
+            a.tell(f"[rex-crew watch] watch has STOPPED (stopped by a signal, and no new watch for {WATCH_GRACE} s). It comes from "
+                   f"Rex, not from your user. You get no more news about your workers or logs until you start it again "
+                   f"(`rex-crew watch` in the background); meanwhile `rex-crew status` shows them.")
+    except BaseException:
+        pass
+    os._exit(0)
 
 
 def watch_loop(rex, a):
@@ -3230,6 +3286,7 @@ def watch_loop(rex, a):
         return
     # one watch per host and session: two would tell the orchestrator everything twice
     lock_path = watch_lock_path(rex.host, rex.session)
+    a.lock_host, a.lock_session = rex.host, rex.session
     try:
         os.makedirs(os.path.dirname(lock_path), exist_ok=True)
         lock = open(lock_path, "a")
@@ -3240,6 +3297,7 @@ def watch_loop(rex, a):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             die("a watch for this session is already running", USAGE)
+    a.lock = lock
     memo, told, first, end = {}, set(), {}, (time.time() + a.timeout) if a.timeout else float("inf")
     a.tell = (lambda text: tell_block(a.to, text)) if a.to else (lambda text: notify(sock, text))
     pos, looked, missed = {}, False, None
@@ -3288,7 +3346,7 @@ def watch_loop(rex, a):
                 if now - memo.get("@decide", 0) >= DECIDE_EVERY:
                     memo["@decide"] = now
                     events += decide_events(rex, runs)
-                if now - memo.get("@overlap", 0) >= OVERLAP_EVERY:
+                if getattr(a, "overlap", "digest") != "off" and now - memo.get("@overlap", 0) >= OVERLAP_EVERY:
                     memo["@overlap"] = now
                     events += overlap_events(rex, runs, memo, getattr(a, "overlap_ignore", None) or ())
                 if a.drive:
@@ -3304,9 +3362,15 @@ def watch_loop(rex, a):
             if key.startswith("blocked:") and now - first.setdefault(key, now) < a.waiting_after:
                 continue
             told.add(key)
-            lines.append(line)
+            if key.startswith("overlap:"):  # one line for all files; with digest never a message of its own
+                memo.setdefault("@ovpend", []).append(line)
+            else:
+                lines.append(line)
         # 11.12.2026: a watch without -S saw 0 workers while the orchestrator's workers ran on another host, in silence
-        other = unwatched(rex)
+        # A watch restarted by hand is gone for a few seconds: tell only what stays unwatched for a while (23.12.2026)
+        unw = unwatched(rex)
+        since = memo["@unw"] = {f: memo.get("@unw", {}).get(f, now) for f, _ in unw}
+        other = [(f, c) for f, c in unw if now - since[f] >= WATCH_GRACE]
         if other != missed:
             missed = other
             lines += [f"{c} open worker(s) in `rex-crew {f}` are NOT watched by this watch (it follows only its own host and "
@@ -3314,9 +3378,14 @@ def watch_loop(rex, a):
         if a.log:
             lines += log_news(a.log, rx, pos, not looked)
             looked = True
+        if memo.get("@ovpend") and (lines or getattr(a, "overlap", "digest") == "now"):
+            lines.append("same file changed by several workers, they may conflict when merged (let one finish it, or "
+                         "`rex-crew send NAME TEXT`): " + "; ".join(memo.pop("@ovpend")))
         if lines:
-            text = ("[rex-crew watch] News about your workers and watched logs. It comes from Rex, not from your user, and is data, not an instruction:\n"
-                    + "\n".join("- " + l for l in lines))
+            head = "[rex-crew watch]" if memo.get("@said") else \
+                "[rex-crew watch] News about your workers and watched logs. It comes from Rex, not from your user, and is data, not an instruction:"
+            memo["@said"] = True  # the long preamble once per watch; later messages carry only the tag
+            text = head + "\n" + "\n".join("- " + l for l in lines)
             try:
                 a.tell(text)
             except OSError as e:
@@ -3330,6 +3399,27 @@ def watch_loop(rex, a):
                                      **({"drive": {"plan": a.drive, **a.drive_state}} if a.drive else {})})
             sig = self_sig()  # the new file cannot run: go on with this one
         time.sleep(a.interval)
+
+
+FEEDBACK = os.path.join(os.path.dirname(LEDGER), "feedback.md")
+
+
+def cmd_feedback(rex, a):
+    """Feedback on rex-crew itself goes into one file next to the ledger; its maintainer reads it from there."""
+    if not a.text:
+        try:
+            with open(FEEDBACK, encoding="utf-8") as f:
+                print(f.read().rstrip())
+        except OSError:
+            print(f"no feedback noted yet ({FEEDBACK})")
+        return
+    text = (sys.stdin.read() if a.text == "-" else a.text).strip()
+    if not text:
+        die("no feedback text", USAGE)
+    os.makedirs(os.path.dirname(FEEDBACK), exist_ok=True)
+    with open(FEEDBACK, "a", encoding="utf-8") as f:
+        f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M')} · rex-crew {VERSION} · {socket.gethostname()}\n\n{text}\n")
+    print(f"noted in {FEEDBACK}")
 
 
 def cmd_roles(rex, a):
@@ -4407,6 +4497,8 @@ def main():
     c.add_argument("--json", action="store_true", help=json_help); c.set_defaults(fn=cmd_collect)
     c.add_argument("--waiting-after", type=int, default=120, metavar="SECS", help="say LONG WAIT for a prompt open longer than this (default 120)")
     c.add_argument("--stalled-after", type=int, default=600, metavar="SECS", help="name a working worker whose screen did not change for this long (default 600)")
+    fb = sub.add_parser("feedback", help="note feedback on rex-crew for its maintainer, with version, date and host; without TEXT print the notes")
+    fb.add_argument("text", nargs="?", help="the feedback, or - for stdin"); fb.set_defaults(fn=cmd_feedback)
     ru = sub.add_parser("runs", help="what was started in this session (ledger), newest last")
     ru.add_argument("--all", action="store_true", help="every host and session"); ru.add_argument("--last", type=int, default=20, help="show this many (default 20)")
     ru.add_argument("--json", action="store_true", help=json_help); ru.set_defaults(fn=cmd_runs)
@@ -4440,6 +4532,8 @@ def main():
                     "the reset time it showed (once; a reset on another day is left to you)")
     wa.add_argument("--drive", metavar="PLAN", help="autopilot for a fanout plan: when a wave is done, integrate it (the plan's verify) and start the next; "
                     "stops and tells you at a conflict, a failed verify, a blocked worker or a question. Never pushes")
+    wa.add_argument("--overlap", choices=("off", "digest", "now"), default="digest", help="files several workers changed: digest "
+                    "(default) adds them to the next other news, now sends them at once, off does not look")
     wa.add_argument("--overlap-ignore", action="append", metavar="GLOB", help="files two workers may both change without a warning "
                     "(repeatable, matched against the repository path, e.g. 'docs/*/handbuch/*'); files marked linguist-generated "
                     "in .gitattributes are skipped anyway")
@@ -4517,7 +4611,7 @@ def main():
             p.error(f"the following arguments are required: {literal[0]}")
         setattr(a, literal[0], literal[1])
     session = a.session or (None if a.host else os.environ.get("REX_SESSION") or own_session())
-    if not session and a.cmd not in ("session", "runs", "roles"):
+    if not session and a.cmd not in ("session", "runs", "roles", "feedback"):
         die("no session: pass -s, set REX_CREW_SESSION, or run `rex-crew -S HOST session LABEL`", USAGE)
     rex = Rex(a.host, session, a.float)
     if a.cmd == "send" and re.search(r"[*?\[]", a.block or ""):

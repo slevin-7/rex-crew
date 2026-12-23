@@ -29,7 +29,7 @@ class Base(unittest.TestCase):
             os.chmod(f"{t}/bin/{agent}", 0o755)
         self.fake_state, self.ledger = f"{t}/fake.json", f"{t}/runs.json"
         env = {"PATH": f"{t}/bin:" + os.environ["PATH"], "FAKE_REX_STATE": self.fake_state,
-               "REX_CREW_STATE": self.ledger, "REX_CREW_SESSION": "s1"}
+               "REX_CREW_STATE": self.ledger, "REX_CREW_SESSION": "s1", "REX_CREW_WATCH_GRACE": "0"}
         p = mock.patch.dict(os.environ, env)
         p.start(); self.addCleanup(p.stop)
         for k in ("REX_BLOCK", "REX_CREW_HOST", "REX_SESSION"):

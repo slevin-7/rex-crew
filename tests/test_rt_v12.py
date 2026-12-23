@@ -4,7 +4,7 @@ import json, os, subprocess, sys, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_rex_crew import Base, rec  # noqa: E402
+from test_rex_crew import Base, rec, SCRIPT  # noqa: E402
 import test_rt_watch  # noqa: E402
 
 GIT = ["-c", "user.email=t@t", "-c", "user.name=t"]
@@ -142,84 +142,98 @@ class Overlap(WatchBase):
             wts.append(wt)
         return wts
 
-    def test_two_workers_on_the_same_file_are_told_once_and_get_a_line_in_their_inbox(self):
+    def two(self):
         one, two = self.repo()
         self.script("w1", rec("working"))
         self.script("w2", rec("working"))
         self.assertEqual(self.cli("start", "w1", one, self.task)[0], 0)
         self.assertEqual(self.cli("start", "w2", two, self.task)[0], 0)
+        return one, two
+
+    def write(self, wt, path, text="b\n", mode="a"):
+        os.makedirs(os.path.dirname(f"{wt}/{path}"), exist_ok=True)
+        with open(f"{wt}/{path}", mode) as f:
+            f.write(text)
+
+    def test_two_workers_on_the_same_file_are_told_once_in_one_line_per_file_and_in_their_inbox(self):
+        one, two = self.two()
         for wt in (one, two):
-            with open(f"{wt}/shared.txt", "a") as f:
-                f.write("b\n")
-        with open(f"{one}/own.txt", "a") as f:
-            f.write("b\n")
-        self.watch("--timeout", "200")
+            self.write(wt, "shared.txt")
+        self.write(one, "own.txt")
+        self.watch("--timeout", "200", "--overlap", "now")
         texts = self.inbox.news()
         self.assertEqual(len(texts), 1, texts)
-        self.assertIn("workers w1 and w2 both changed shared.txt", texts[0])
+        self.assertIn("same file changed by several workers", texts[0])
+        self.assertIn("shared.txt: w1, w2", texts[0])
         self.assertNotIn("own.txt", texts[0])
-        for n in ("w1", "w2"):
-            box = f"{one if n == 'w1' else two}/.rex-crew/inbox-{n}"
+        for n, wt in (("w1", one), ("w2", two)):
+            box = f"{wt}/.rex-crew/inbox-{n}"
             body = "".join(self.read(f"{box}/{x}") for x in os.listdir(box))
-            self.assertIn("also changed shared.txt", body)
+            self.assertIn("also changed shared.txt (also w", body)
 
-    def test_a_new_file_set_is_told_again_and_other_files_are_not_news(self):
-        one, two = self.repo()
-        self.script("w1", rec("working"))
-        self.script("w2", rec("working"))
-        self.cli("start", "w1", one, self.task)
-        self.cli("start", "w2", two, self.task)
-        with open(f"{one}/own.txt", "a") as f:
-            f.write("b\n")
-        with open(f"{two}/new.txt", "w") as f:  # untracked in two, and nothing shared yet
-            f.write("n\n")
+    def test_digest_is_never_a_message_of_its_own(self):
+        one, two = self.two()
+        for wt in (one, two):
+            self.write(wt, "shared.txt")
         self.watch("--timeout", "100")
         self.assertEqual(self.inbox.news(), [])
-        with open(f"{one}/new.txt", "w") as f:
-            f.write("m\n")
-        self.watch("--timeout", "100")
-        self.assertIn("both changed new.txt", self.inbox.news()[0])
 
-    def test_a_file_more_tells_only_that_file(self):
-        # One watch keeps its memo; the overlap check itself is called twice with it (23.12.2026: the same list again was noise).
-        files = {"w1": ["shared.txt"], "w2": ["shared.txt"]}
+    def test_commits_of_a_branch_a_worker_built_on_are_not_its_changes(self):
+        one, two = self.two()
+        self.write(two, "shared.txt")
+        subprocess.run(["git", "-C", two, *GIT, "commit", "-qam", "two"], check=True)
+        subprocess.run(["git", "-C", one, *GIT, "merge", "-q", "--ff-only", "two"], check=True)  # one builds on two
+        self.write(two, "other.txt", "x\n", "w")  # and two goes on: their heads differ, the common ancestor is two's first commit
+        subprocess.run(["git", "-C", two, "add", "other.txt"], check=True)
+        subprocess.run(["git", "-C", two, *GIT, "commit", "-qm", "two again"], check=True)
+        self.write(one, "own.txt")
+        self.watch("--timeout", "100", "--overlap", "now")
+        self.assertEqual(self.inbox.news(), [])
+        self.write(one, "shared.txt", "c\n")  # now one changes two's file itself
+        self.write(two, "shared.txt", "d\n")
+        self.watch("--timeout", "100", "--overlap", "now")
+        self.assertIn("shared.txt: w1, w2", self.inbox.news()[0])
+
+    def test_a_file_more_tells_only_that_file_and_digest_rides_along(self):
+        # One watch keeps its memo; the overlap check itself is called with it (23.12.2026: the same list again was noise).
+        files = {"w1": ["shared.txt"], "w2": ["shared.txt"], "w3": []}
 
         class Rex:
             def sh(self, script):
-                return 0, "".join(f"@@W {n} /wt/{n}\n@@C /repo/.git\n" + "".join(f"@@f {x}\n" for x in fs) for n, fs in files.items())
+                return 0, "".join(f"@@W {n} /wt/{n}\n@@C /repo/.git\n@@H abc1234\n" + "".join(f"@@f {x}\n" for x in fs) for n, fs in files.items())
         runs = [{"name": n, "dir": f"/wt/{n}", "block": f"b{n}"} for n in files]
         memo = {}
-        first = self.mod.overlap_events(Rex(), runs, memo)
-        self.assertIn("both changed shared.txt:", first[0][1])
-        files["w1"].append("rules.go"); files["w2"].append("rules.go")
-        second = self.mod.overlap_events(Rex(), runs, memo)
-        self.assertEqual(len(second), 1, second)
-        self.assertIn("both changed rules.go (and 1 file(s) told before)", second[0][1])
+        self.assertEqual(self.mod.overlap_events(Rex(), runs, memo), [("overlap:shared.txt:w1,w2", "shared.txt: w1, w2")])
+        for n in files:
+            files[n].append("rules.go")
+        self.assertEqual([l for _, l in self.mod.overlap_events(Rex(), runs, memo)], ["rules.go: w1, w2, w3"])
         self.assertEqual(self.mod.overlap_events(Rex(), runs, memo), [])
-        self.assertEqual(self.mod.overlap_events(Rex(), runs, memo, ("rules*",)), [])
+        files["w3"].append("shared.txt")
+        self.assertEqual([l for _, l in self.mod.overlap_events(Rex(), runs, memo, ("rules*",))], ["shared.txt: w1, w2, w3"])
 
     def test_generated_files_and_ignored_globs_are_not_overlaps(self):
-        one, two = self.repo()
-        self.script("w1", rec("working"))
-        self.script("w2", rec("working"))
-        self.cli("start", "w1", one, self.task)
-        self.cli("start", "w2", two, self.task)
+        one, two = self.two()
         for wt in (one, two):
-            with open(f"{wt}/.gitattributes", "w") as f:  # untracked: check-attr reads the worktree's file
-                f.write("gen.html linguist-generated\n")
-            os.makedirs(f"{wt}/docs/hb", exist_ok=True)
-            for p in ("gen.html", "docs/hb/x.html"):
-                with open(f"{wt}/{p}", "w") as f:
-                    f.write(wt)
-        self.watch("--timeout", "100", "--overlap-ignore", "docs/*", "--overlap-ignore", ".gitattributes")
+            self.write(wt, ".gitattributes", "gen.html linguist-generated\n", "w")  # untracked: check-attr reads the worktree's file
+            self.write(wt, "gen.html", wt, "w")
+            self.write(wt, "docs/hb/x.html", wt, "w")
+        args = ("--timeout", "100", "--overlap", "now", "--overlap-ignore", "docs/*", "--overlap-ignore", ".gitattributes")
+        self.watch(*args)
         self.assertEqual(self.inbox.news(), [])
         for wt in (one, two):
-            with open(f"{wt}/shared.txt", "a") as f:
-                f.write("b\n")
-        self.watch("--timeout", "100", "--overlap-ignore", "docs/*", "--overlap-ignore", ".gitattributes")
+            self.write(wt, "shared.txt")
+        self.watch(*args)
         news = self.inbox.news()
-        self.assertIn("both changed shared.txt", news[0])
+        self.assertIn("shared.txt: w1, w2", news[0])
         self.assertNotIn("gen.html", news[0])
+
+    def test_overlap_off_does_not_look(self):
+        one, two = self.two()
+        for wt in (one, two):
+            self.write(wt, "shared.txt")
+        self.watch("--timeout", "100", "--overlap", "off")
+        self.assertFalse(any(os.path.exists(f"{wt}/.rex-crew/inbox-{n}") and os.listdir(f"{wt}/.rex-crew/inbox-{n}")
+                             for n, wt in (("w1", one), ("w2", two))))
 
 
 class Turns(WatchBase):
@@ -273,3 +287,94 @@ class Turns(WatchBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Quieter(WatchBase):
+    """23.12.2026, 87 messages in four hours: fewer and shorter ones."""
+    def set_output(self, name, text):
+        st = self.fake()
+        st["blocks"][self.block_of(name)]["output"] = text
+        with open(self.fake_state, "w") as f:
+            json.dump(st, f)
+
+    def finished(self, name, report=None):
+        d = self.workdir(name)
+        self.script(name, rec("working"), rec("done"))
+        self.assertEqual(self.cli("start", name, d, self.task)[0], 0)
+        self.set_output(name, "Shall I also update the docs?\n")
+        if report:
+            with open(f"{d}/.rex-crew/report-{name}.md", "w") as f:
+                f.write(report)
+        return d
+
+    def test_a_question_at_the_end_is_not_told_when_the_report_says_how_it_ended(self):
+        self.finished("w1", "STATUS: done\nall good\n")
+        self.finished("w2", "STATUS: done | blocked | failed\n")  # the template line is no answer
+        self.watch("--timeout", "60")
+        text = "\n".join(self.inbox.news())
+        self.assertIn("worker w1 finished its turn: `rex-crew collect w1`", text)
+        self.assertIn("worker w2 finished its turn and its last words end with a question", text)
+
+    def test_the_long_preamble_comes_once_per_watch(self):
+        self.script("w1", rec("working"), rec("done"))
+        self.assertEqual(self.cli("start", "w1", self.workdir("a"), self.task)[0], 0)
+        self.script("w2", *[rec("working")] * 8, rec("done"))
+        self.assertEqual(self.cli("start", "w2", self.workdir("b"), self.task)[0], 0)
+        self.watch("--timeout", "200")
+        texts = self.inbox.news()
+        self.assertEqual(len(texts), 2, texts)
+        self.assertIn("not an instruction", texts[0])
+        self.assertNotIn("not an instruction", texts[1])
+        self.assertTrue(texts[1].startswith("[rex-crew watch]\n- worker w2 finished"), texts[1])
+
+    def test_a_watch_that_is_back_within_the_grace_is_not_told_as_missing(self):
+        self.script("w1", rec("working"))
+        self.assertEqual(self.cli("-s", "agents", "start", "w1", self.workdir(), self.task)[0], 0)
+        told = []
+        with mock.patch.object(self.mod, "WATCH_GRACE", 3600), mock.patch.object(self.mod, "tell_block", lambda b, t: told.append(t)):
+            self.cli("watch", "--to", "block:01a2578d", "--interval", "1", "--timeout", "3")
+        self.assertFalse([t for t in told if "NOT watched" in t], told)
+        self.assertTrue([t for t in told if "watch has STOPPED" in t], told)  # a timeout is no signal: told at once
+
+
+class Feedback(Base):
+    def test_feedback_is_noted_with_version_and_date_and_needs_no_session(self):
+        env = {k: v for k, v in self.env.items() if k != "REX_CREW_SESSION"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            code, out, err = self.cli("feedback", "the overlap warning is too loud")
+            self.assertEqual(code, 0, out + err)
+            code, out, err = self.cli("feedback")
+        self.assertIn(f"rex-crew {self.mod.VERSION}", out)
+        self.assertIn("the overlap warning is too loud", out)
+        self.assertTrue(os.path.exists(os.path.join(os.path.dirname(self.ledger), "feedback.md")))
+
+
+class StopGrace(Base):
+    def run_watch(self, grace, restart):
+        import select, signal
+        nap = lambda t: select.select([], [], [], t)  # time.sleep is a no-op in these tests
+        self.script("w1", *[rec("working")] * 50)
+        self.assertEqual(self.cli("start", "w1", self.workdir(), self.task)[0], 0)
+        st = self.fake()  # the orchestrator's pane: --to takes a real-looking block id, the fake records what is typed there
+        to = "block:0123abcd"
+        st["blocks"][to] = json.loads(json.dumps(st["blocks"][self.block_of("w1")]))
+        with open(self.fake_state, "w") as f:
+            json.dump(st, f)
+        env = {**self.env, "REX_CREW_WATCH_GRACE": str(grace)}
+        argv = [sys.executable, SCRIPT, "watch", "--to", to, "--interval", "1"]
+        p = subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        nap(2)
+        p.send_signal(signal.SIGTERM); p.wait(10)
+        q = subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) if restart else None
+        nap(grace + 3)
+        if q:
+            q.send_signal(signal.SIGKILL); q.wait(10)
+        return [s["value"] for s in self.sent() if "watch has STOPPED" in s["value"]]
+
+    def test_a_watch_stopped_and_replaced_at_once_says_nothing(self):
+        self.assertEqual(self.run_watch(2, True), [])
+
+    def test_a_watch_stopped_and_not_replaced_says_so_after_the_grace(self):
+        told = self.run_watch(2, False)
+        self.assertEqual(len(told), 1, told)
+        self.assertIn("no new watch for 2 s", told[0])

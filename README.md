@@ -232,6 +232,7 @@ rex-crew answer BLOCK --text 2024    # free text that is only digits (plain digi
 rex-crew send 'review-*' "text"      # the same message to every open worker whose name matches
 rex-crew send BLOCK "text"           # at its prompt: typed now; working: Claude (and Codex, see SKILL.md) gets it after its next tool call (a hook), else collect or watch types it at its prompt
 rex-crew sh 'git -C /abs/repo log --oneline -3'   # any shell command on the host
+rex-crew feedback TEXT               # note feedback on rex-crew (version, date, host) in ~/.local/state/rex-crew/feedback.md
 rex-crew runs                        # ledger of started workers, kept on disk across conversations; works without a session:
                                      # then it lists every session, with columns state name started host dir block session age
 # The ledger is ~/.local/state/rex-crew/runs.json (override: REX_CREW_STATE). An unreadable file is moved aside as

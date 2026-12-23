@@ -142,10 +142,15 @@ which installs to a new directory: restart watch then. A host that does not answ
 2 minutes is told as "no longer reports a status" (its program ended, e.g. after a network drop); the worker's hooks
 write `turn_start` / `turn_stop` lines to `.rex-crew/turns-NAME.jsonl`, so a turn that started and never ended says
 "crashed or killed", one that ended says "after a finished turn". Every 60 s watch also compares what the open workers
-of one repository changed (`git diff --name-only` since their start, plus untracked files) and tells when two changed
-the same file, each file once per pair (a later message names only the new ones); both workers get a line in their inbox.
+of one repository changed (per pair since their common ancestor, `git merge-base`, plus uncommitted and untracked files:
+a worker that built on another's branch does not count its commits) and lists each file several workers changed, one line
+per file (`terminkette.go: ru1, t08`), each file once per pair. `--overlap digest` (default) adds that line to the next
+other news and never sends it alone; `now` sends it at once, `off` does not look. The workers get a line in their inbox.
 Generated files are skipped: those marked `linguist-generated` in `.gitattributes`, and `watch --overlap-ignore GLOB`
-(repeatable, e.g. `'docs/*/handbuch/*'`). Same host and session only, like the rest of watch. `status` hides rex-crew's own throwaway tabs (`crew-sh`).
+(repeatable, e.g. `'docs/*/handbuch/*'`). Same host and session only, like the rest of watch. `status` hides rex-crew's own throwaway tabs (`crew-sh`). The long preamble comes with the first message of a watch only. A watch
+stopped by a signal says STOPPED only if no new watch runs 60 s later, and a missing watch for another host or session is
+told only after 60 s, so a restart by hand is quiet. Feedback on rex-crew itself: `rex-crew feedback TEXT` (or `-` for
+stdin) notes it with version, date and host in `~/.local/state/rex-crew/feedback.md`; `rex-crew feedback` prints it.
 
 ### Fan out from one plan, integrate afterwards
 
