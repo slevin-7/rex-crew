@@ -64,7 +64,10 @@ the sidecar's HUB box.
 **Told, not polled.** `rex-crew watch`, run in the background from the orchestrator's Claude Code shell, writes
 one message into that conversation when a worker finishes, waits or fails. With `--continue-after-limit`, a worker
 that stopped at the usage limit is told to continue once the limit has reset. It also says when a host stops
-answering and when a worker's program ends, and it restarts itself after a `git pull` of rex-crew.
+answering and when a worker's program ends (a crash, a turn that started and never ended, is told apart from a normal end),
+when two workers of one repository change the same file, and it restarts itself after a `git pull` of rex-crew. A worker
+whose turn ends without a report is asked once by its Stop hook and then marked `incomplete`; `collect` then shows the end
+of its last message.
 
 **Other machines.** `-S HOST` is any label from `rex hosts`. Nothing has to be installed on the host besides the
 agent: tasks, reports and checks travel through Rex.

@@ -79,7 +79,7 @@ class Inbox(Base):
     """send to a working Claude worker goes into its inbox; its hook hands it over after a tool call or at its turn's end."""
     def hook(self, d, name, line):
         env = dict(os.environ, CLAUDE_PROJECT_DIR=d)
-        return subprocess.run(["sh", "-c", self.mod.inbox_hook(name, line)], env=env, capture_output=True, text=True).stdout
+        return subprocess.run(["sh", "-c", self.mod.inbox_hook(name, line)], env=env, input="{}", capture_output=True, text=True).stdout
 
     def started(self, *states):
         d = self.workdir()
@@ -96,8 +96,8 @@ class Inbox(Base):
         self.assertIn("after its next tool call", out)
         got = json.loads(self.hook(d, "w1", 1))
         self.assertIn("keep the old API", got["hookSpecificOutput"]["additionalContext"])
+        self.report(d, "w1")  # with a report the Stop hook has nothing to ask for
         self.assertEqual(self.hook(d, "w1", 2).strip(), "{}", "handed over once")
-        self.report(d, "w1")
         code, out, err = self.cli("collect", "w1", "--timeout", "60")
         self.assertEqual(code, 0, out + err)
         self.assertNotIn("keep the old API", [s["value"] for s in self.sent()])
