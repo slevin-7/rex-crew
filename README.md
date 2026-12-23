@@ -216,6 +216,8 @@ rex-crew fanout plan.json [--preamble F]
 rex-crew integrate /abs/repo api docs --verify 'npm test' [--verify-timeout SEC] [--require-review]
 rex-crew review api [--role security] [--agent codex] [--base REF] [--as NAME]   # a fresh read-only reviewer on a finished worker's branch
 rex-crew review api --role quality,testing,critical   # one focused reviewer per role, side by side (named api-quality, ...)
+rex-crew salvage api [--close]                       # a replacement for a dead or stuck worker, on its checkout and branch (max 3)
+rex-crew watch --drive plan.json [--max-workers N]    # the fanout, collect, integrate loop on autopilot; stops at anything odd, never pushes
 rex-crew fix api [--verify CMD] [--extra TEXT|FILE]   # a fixer on the failed reviews of api's current tip; then review again
 rex-crew --float run NAME /abs/dir task.md            # the worker opens as a minimized floating pane in your tab (or REX_CREW_FLOAT=1)
 rex-crew roles [ROLE]
@@ -255,6 +257,14 @@ starts only the workers whose predecessors are merged into `base` (by `integrate
 prints `waiting: NAME (after ...)` for the rest. Run `collect`, `integrate`, and `fanout` with the same plan again: it
 skips what is started or merged and starts the next wave from the merged `base`, and says `plan done` at the end. A
 plan without either key starts every worker at once, as before.
+
+**Autopilot.** `rex-crew watch --drive plan.json [--max-workers N]` runs that loop for you: once a wave's workers are done
+it integrates them (with the plan's `verify`), starts the next wave, and queues workers beyond `--max-workers` until a
+slot is free. It stops and tells you at a conflict, a failed verify, a blocked worker or a question. It never pushes.
+
+**A worker died?** `rex-crew salvage NAME` starts a replacement of the same name in the same checkout and branch, briefed
+with the original task, the commits and diff, its last report and the end of its transcript (all quoted as data).
+The old run is marked `replaced`; after 3 salvages of one task it refuses and a person decides. `--close` for a stuck worker with an open pane.
 
 **Cheap subagents, and an advisor** (on `start`, `run`, and as plan keys `"subagent_model"`, `"advisor"` in `fanout`):
 `--subagent-model haiku` lets the worker open subagents, but every one runs on that model (forced: the worker cannot pick a bigger one)

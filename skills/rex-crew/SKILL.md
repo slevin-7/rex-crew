@@ -172,7 +172,9 @@ Plan keys: `repo` (required), `base` (default HEAD), `copy`, `agent`, `agent_arg
 **Waves.** `"after": ["api"]` (only workers listed earlier) and `"files": ["src/api"]` (paths it changes; a shared file or
 folder with an earlier worker means after it) make the plan run in waves. Each `fanout` call starts the workers whose
 predecessors are merged into `base` by `integrate`, prints `waiting: NAME (after ...)` for the rest, and skips workers
-already started or merged. Loop: `fanout` → `collect` → `integrate` → `fanout` again, until it prints `plan done`. Give
+already started or merged. Loop: `fanout` → `collect` → `integrate` → `fanout` again, until it prints `plan done`, or let `rex-crew watch --drive plan.json [--max-workers N]` do the loop: when a wave is done it runs
+`integrate` (with the plan's `verify`), starts the next wave, and queues workers beyond `--max-workers` until a slot frees up. Any
+conflict, failed verify, blocked or unclean worker or question stops it with a `DRIVE STOPPED: ...` message to you; it never pushes. Give
 `files` whenever two tasks might touch the same code: they then never run at the same time, and the later one starts
 from the merged result instead of conflicting at `integrate`. A misspelled key, a bad or repeated NAME, an unreadable or empty task,
 a `copy` path that is absolute, uses `..` or does not exist, an empty `verify`, a base that is not a commit, an existing branch or checkout of that name,
@@ -195,7 +197,8 @@ Then set the address from the row and continue: `export REX_CREW_HOST=HOST REX_C
 With a session set, `runs` and `collect` show only that session; if it is empty but live workers exist elsewhere they print the `-S/-s` flags to reach them.
 Then: `status` (what each pane shows now), `collect --policy policy.json` (reports each finished worker once, prints each waiting one with copyable
 `approve`/`answer` lines), `screen BLOCK` and `send BLOCK "write the report"` for an `unclean` one, then `collect NAME`.
-`gone` is final for the pane: read its `git` and report, then integrate or restart. When all are `done`/`gone`, `integrate`, remove the checkouts
+`gone` is final for the pane: read its `git` and report, then integrate or restart. To restart it with what it left,
+`rex-crew salvage NAME` starts a replacement (same NAME, checkout and branch) briefed with the task, commits, diff, last report and transcript tail, all quoted as data; the old run becomes `replaced`; a stuck worker with an open pane needs `--close`; after 3 salvages of one task it refuses. When all are `done`/`gone`, `integrate`, remove the checkouts
 and check that `status` lists nothing and `runs` shows no live worker. `tests/walkthrough_resume.sh` and `tests/walkthrough_lessons.sh` play this against the fake host.
 
 ## Roles: say who the worker is, not how to work
