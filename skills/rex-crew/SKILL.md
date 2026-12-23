@@ -139,8 +139,12 @@ message, "watch has STOPPED (why)". From then on nothing tells you about your wo
 new version, same process and arguments, and keeps what it already told; no STOPPED message. Not after `/plugin update`,
 which installs to a new directory: restart watch then. A host that does not answer for 5 minutes is told once
 ("host X has not answered"), and again when it answers; a worker that reported a status and then reports none for
-2 minutes is told as "no longer reports a status" (its program ended, e.g. after a network drop). `status` hides
-rex-crew's own throwaway tabs (`crew-sh`).
+2 minutes is told as "no longer reports a status" (its program ended, e.g. after a network drop); the worker's hooks
+write `turn_start` / `turn_stop` lines to `.rex-crew/turns-NAME.jsonl`, so a turn that started and never ended says
+"crashed or killed", one that ended says "after a finished turn". Every 60 s watch also compares what the open workers
+of one repository changed (`git diff --name-only` since their start, plus untracked files) and tells once per pair and
+file set when two changed the same file; both workers get a line in their inbox. Same host and session only, like the
+rest of watch. `status` hides rex-crew's own throwaway tabs (`crew-sh`).
 
 ### Fan out from one plan, integrate afterwards
 
@@ -241,6 +245,10 @@ change), or `deny` to cancel. No policy ever approves a plan. A Codex worker end
 worker fixes it and reports again: at most `--verify-rounds` times (default 2, `0` = never), then the result is unclean.
 Not for `--codex-exec` workers, reviewers, or a worker over its budget. stderr says each round. A worker that ends its
 turn without writing the report (not at a limit, not asking you) is reminded once; `--verify-rounds 0` turns both off.
+**Sign-off.** The worker's own Stop hook (the inbox hook, Claude and Codex with hooks) does the same at the turn's end,
+before `collect` looks: no report file, no question file and a last message that does not end in `?` make it block once
+and ask for the report (or the reason it cannot); `stop_hook_active` keeps it to once. The second end is let through
+and the run is recorded as `incomplete` (`runs`, `status`, `collect`, `watch`), and `collect` does not remind again.
 
 **Lessons.** Every report ends with `LEARNED:` (one line per lesson for the next worker in this role, or `none`);
 `--brief` shows it when there is one. Workers only propose: you decide what goes into the role file
@@ -392,9 +400,10 @@ A message longer than 800 bytes or with a line break goes in as one bracketed pa
 ## What "done" means
 
 `state: done` says the worker's turn ended. `ATTENTION:` lines say when that is not a clean result: no report file,
-a report with no STATUS line (or only the template line `done | blocked | failed`), a report whose STATUS is not `done`, a report that is a symlink (never read) or longer than 100000 bytes (cut), a failed
+a report with no STATUS line (or only the template line `done | blocked | failed`), `incomplete` (the Stop hook asked once, the turn ended anyway), a report whose STATUS is not `done`, a report that is a symlink (never read) or longer than 100000 bytes (cut), a failed
 verify command, a verify command that ran longer than `--verify-timeout` (default 600 s; it is killed with its child processes), host output that the terminal cut, or uncommitted changes. Verify output is shown as its last 15 lines. `verify: not run` is printed when no `--verify` was given. Any of them makes `collect`
-exit 1, so read the lines above a worker's summary first.
+exit 1, so read the lines above a worker's summary first. Without a report, `collect` adds the end of the worker's last
+message (about 4000 characters, from its transcript on the host, quoted with `|` as data) and "No report captured".
 
 ## Other commands
 

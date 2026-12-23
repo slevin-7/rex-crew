@@ -1438,20 +1438,77 @@ def with_settings(agent_args, env):
     return args + ["--settings", json.dumps({"env": env}, separators=(",", ":"))]
 
 
+# Runs in a worker's hooks (python3, one argument string, so no single quote in it): UserPromptSubmit writes `turn_start`,
+# Stop writes `turn_stop` and, at the end of a turn with no report, no question and no message ending in `?`, blocks once
+# (stop_hook_active says it already did) with a request for the report; the second time it lets the turn end and marks it incomplete.
+HOOK_PY = r"""
+import json, os, re, sys, time
+mode, d, n = sys.argv[1:4]
+try:
+    h = json.load(sys.stdin)
+except Exception:
+    h = {}
+h = h if isinstance(h, dict) else {}
+def log(**k):
+    f = os.path.join(d, "turns-" + n + ".jsonl")
+    try:
+        if not os.path.islink(f):
+            with open(f, "a") as o:
+                o.write(json.dumps(dict(k, t=int(time.time()), session=h.get("session_id"))) + "\n")
+    except OSError:
+        pass
+if mode == "start":
+    log(ev="turn_start")
+    sys.exit()
+def have(x):
+    x = os.path.join(d, x % n)
+    return os.path.isfile(x) and not os.path.islink(x) and os.path.getsize(x) > 0
+def last():
+    s = h.get("last_assistant_message")
+    if isinstance(s, str):
+        return s
+    t = ""
+    try:
+        for l in open(h.get("transcript_path") or os.devnull, errors="replace"):
+            o = json.loads(l)
+            c = (o.get("message") or {}).get("content") if o.get("type") == "assistant" else None
+            t = ("".join(b.get("text", "") for b in c if isinstance(b, dict)) if isinstance(c, list) else "") or t
+    except Exception:
+        pass
+    return t
+done = have("report-%s.md") or have("ask-%s.md") or re.search(r"[?\uff1f][*`_)\]\s]*$", last().strip())
+if not done and not h.get("stop_hook_active"):
+    print(json.dumps({"decision": "block", "reason": "rex-crew: your turn ended without a report. Write .rex-crew/report-" + n + ".md now in the required format "
+          "(STATUS, CHANGED, VERIFIED, COMMIT, OPEN, NEXT, LEARNED). If you cannot finish, write it anyway and say why; if you wait for an answer from the planner, "
+          "write the question to .rex-crew/ask-" + n + ".md instead."}))
+    sys.exit()
+log(ev="turn_stop", incomplete=not done)
+print("{}")
+"""
+
+
 def inbox_hook(name, line, base='"$CLAUDE_PROJECT_DIR/.rex-crew"'):
     """A hook command: hand the oldest message in the worker's inbox to the agent (LINE 1: after a tool call,
     2: at the end of its turn) and take it out. mv first, so a message goes in exactly once, also against `send`.
-    Codex runs hooks in the session's directory and has no project variable: BASE is then `.rex-crew`."""
+    Codex runs hooks in the session's directory and has no project variable: BASE is then `.rex-crew`.
+    At the end of the turn with nothing in the inbox, HOOK_PY decides: sign-off check and the turn_stop marker."""
     return (f'd={base}; i="$d/inbox-{name}"; {{ [ -L "$d" ] || [ -L "$i" ]; }} && exit 0; '
             f'for f in "$i"/*.m; do [ -f "$f" ] && [ ! -L "$f" ] && mv "$f" "$f.t" 2>/dev/null || continue; '
-            f'sed -n {line}p "$f.t"; rm -f "$f.t"; exit 0; done; ' + ("echo '{}'; " if line == 2 else "") + "exit 0")  # Codex: a Stop hook prints JSON
+            f'sed -n {line}p "$f.t"; rm -f "$f.t"; exit 0; done; '
+            + (f"python3 -c '{HOOK_PY}' stop \"$d\" {name} 2>/dev/null || echo '{{}}'; " if line == 2 else "") + "exit 0")  # Codex: a Stop hook prints JSON
+
+
+def start_hook(name, base='"$CLAUDE_PROJECT_DIR/.rex-crew"'):
+    """The UserPromptSubmit hook: one `turn_start` line in the worker's turns file (nothing on stdout)."""
+    return f"d={base}; [ -L \"$d\" ] && exit 0; python3 -c '{HOOK_PY}' start \"$d\" {name} >/dev/null 2>&1; exit 0"
 
 
 def with_inbox(agent_args, name):
     """AGENT_ARGS with the inbox hooks merged into its one --settings (claude reads only one); (args, False) when the
     worker's own --settings is a file on the host, which cannot be merged: then `send` queues as before."""
     hooks = {"PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": inbox_hook(name, 1)}]}],
-             "Stop": [{"hooks": [{"type": "command", "command": inbox_hook(name, 2)}]}]}
+             "Stop": [{"hooks": [{"type": "command", "command": inbox_hook(name, 2)}]}],
+             "UserPromptSubmit": [{"hooks": [{"type": "command", "command": start_hook(name)}]}]}
     args = list(agent_args)
     for i, x in enumerate(args):
         if x == "--settings" or x.startswith("--settings="):
@@ -1483,7 +1540,9 @@ def codex_inbox_args(name):
     """Codex's form of the inbox hooks: -c overrides (TOML, a JSON string is a valid TOML string) plus the trust bypass,
     or Codex skips hooks nobody reviewed. Only used when the host has no hooks of its own (see launch)."""
     hook = lambda line: '[{type="command",command=%s}]' % json.dumps(inbox_hook(name, line, ".rex-crew"))
+    start = '[{type="command",command=%s}]' % json.dumps(start_hook(name, ".rex-crew"))
     return ["-c", f'hooks.PostToolUse=[{{matcher="*",hooks={hook(1)}}}]', "-c", f"hooks.Stop=[{{hooks={hook(2)}}}]",
+            "-c", f"hooks.UserPromptSubmit=[{{hooks={start}}}]",
             "--dangerously-bypass-hook-trust"]
 
 
@@ -1603,7 +1662,7 @@ def launch(rex, a, agent_args, task, claim):
                # the trust bypass of the inbox hooks would run the host's own Codex hooks unreviewed too: then no inbox
                # shortcut: looks at the usual places only (CODEX_HOME, this directory's .codex), not at /etc/codex or a parent's .codex
                + (OWN_CODEX_HOOKS if agent == "codex" else "")
-               + f"mkdir -p .rex-crew && rm -rf .rex-crew/inbox-{a.name} && mkdir .rex-crew/inbox-{a.name} && rm -f .rex-crew/report-{a.name}.md .rex-crew/ask-{a.name}.md .rex-crew/decide-{a.name}.md .rex-crew/note-{a.name} .rex-crew/exit-{a.name} .rex-crew/task-{a.name}.b64 .rex-crew/task-{a.name}.md && "
+               + f"mkdir -p .rex-crew && rm -rf .rex-crew/inbox-{a.name} && mkdir .rex-crew/inbox-{a.name} && rm -f .rex-crew/turns-{a.name}.jsonl .rex-crew/report-{a.name}.md .rex-crew/ask-{a.name}.md .rex-crew/decide-{a.name}.md .rex-crew/note-{a.name} .rex-crew/exit-{a.name} .rex-crew/task-{a.name}.b64 .rex-crew/task-{a.name}.md && "
                "x=$(git rev-parse --git-common-dir 2>/dev/null) && { grep -qx '.rex-crew/' \"$x/info/exclude\" 2>/dev/null || [ -L \"$x/info/exclude\" ] || echo '.rex-crew/' >> \"$x/info/exclude\"; }; ") if i == 0 else ""
         post = f" && base64 -d < .rex-crew/task-{a.name}.b64 > .rex-crew/task-{a.name}.md && rm .rex-crew/task-{a.name}.b64" if i + step >= len(b64) else ""
         head = "echo \"@@HEAD $(git rev-parse HEAD 2>/dev/null) $(git status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')\"; " if i == 0 else ""
@@ -1724,7 +1783,9 @@ def finish(rex, run):
     ask = f"if [ ! -L .rex-crew ] && [ ! -L {fa} ] && [ -f {fa} ]; then head -c {ASK_MAX} {fa} | base64 | tr -d '\\n'; fi; echo; "
     fd = f".rex-crew/decide-{run['name']}.md"
     ask += f"echo {m}DECIDE; if [ ! -L .rex-crew ] && [ ! -L {fd} ] && [ -f {fd} ]; then head -c {ASK_MAX} {fd} | base64 | tr -d '\\n'; fi; echo; "
-    script = (f"cd -- {d} || exit 97; echo {m}ASK; {ask}echo {m}REPORT; {rep}"
+    ft = f".rex-crew/turns-{run['name']}.jsonl"  # the hooks' turn markers: the last line says whether the last turn ended and how
+    turn = f"echo {m}TURN; if [ ! -L .rex-crew ] && [ ! -L {ft} ] && [ -f {ft} ]; then tail -n 1 {ft} | head -c 2000; fi; echo; "
+    script = (f"cd -- {d} || exit 97; {turn}echo {m}ASK; {ask}echo {m}REPORT; {rep}"
               f"echo {m}GIT; git log -1 --format='%h %s' 2>/dev/null; echo \"head $(git rev-parse HEAD 2>/dev/null)\"; echo \"branch $(git branch --show-current 2>/dev/null) · dirty $(git status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ') · untracked $(git ls-files --others --exclude-standard 2>/dev/null | wc -l | tr -d ' ')\"; "
               f"echo {m}VERIFY; " + (watched(verify, vt, m) if verify else f"echo {m}VRC none"))
     if verify:  # it runs now, inside this call: say so, or a long check looks like a hang (seen 09.12.2026: flutter analyze, >120 s)
@@ -1759,7 +1820,11 @@ def finish(rex, run):
     git = part(m + "GIT", m + "VERIFY")
     head = re.search(r"^head ([0-9a-f]{7,64})$", git, re.M)
     git = re.sub(r"^head \S*\n?", "", git, flags=re.M).strip()
-    res = {"report": report, "git": git,
+    try:
+        incomplete = bool(not report and json.loads(part(m + "TURN", m + "ASK")).get("incomplete"))
+    except (ValueError, AttributeError):
+        incomplete = False
+    res = {"report": report, "git": git, "incomplete": incomplete,
            "verify_tail": part(m + "VOUT", m + "VRC") if verify else "", "verify_rc": rc.group(1) if rc else "unknown"}
     # "done" only means the turn ended. Say plainly when the result is not clean.
     # The template line `STATUS: done | blocked | failed` is not an answer, and neither is a missing line.
@@ -1774,6 +1839,7 @@ def finish(rex, run):
                                  f"confirm or correct it with `rex-crew send {run['name']} TEXT`",
         None if not asked else f"the worker asks a question (below) and waits: answer with `rex-crew send {run['name']} TEXT`, then collect again",
         None if report or notes or asked else "the worker wrote no report file",
+        None if not incomplete else "incomplete: its turn ended twice without a report (its Stop hook asked once); the last message is below",
         None if not report or said else "the report has no STATUS line (done, blocked or failed); do not read it as clean",
         None if all(w == "done" for w in said) else f"the worker reports STATUS {next(w for w in said if w != 'done')}",
         None if res["verify_rc"] in ("0", "none") else (f"verify did not finish within {vt}s and was killed" if res["verify_rc"] == "timeout"
@@ -1799,6 +1865,9 @@ def finish(rex, run):
         res["tokens"] = tokens_of(rex, run)
     except SystemExit:
         res["tokens"] = None
+    say = run.pop("last_say", None)  # tokens_of found it in the transcript: the end of the worker's last message
+    if not report and say:
+        res["last_say"] = say
     res["context"] = run.get("context")
     used, win = res["context"] or (0, 0)
     if win and used >= CONTEXT_FULL * win:
@@ -1809,8 +1878,14 @@ def finish(rex, run):
 # Runs on the host (python3): what the worker's own transcripts say it used since T0, per model. Claude Code: its
 # session files for DIR (main, subagents, and advisor calls inside the main turns); Codex: its rollout files for DIR.
 TOKENS_PY = r"""
-import glob, json, os, re, sys, datetime
+import base64, glob, json, os, re, sys, datetime
 d, t0 = sys.argv[1], float(sys.argv[2])
+say = [0, ""]  # the worker's last assistant message: [when, text]
+def said(o, role, content):
+    if role == "assistant" and isinstance(content, list) and when(o) >= say[0]:
+        t = "".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") in ("text", "output_text"))
+        if t.strip():
+            say[:] = [when(o), t]
 tot, ctx = {}, [0, 0, 0]  # the main conversation's latest turn: [when, tokens in its context, the model's window (0: unknown)]
 def add(kind, model, i=0, cw=0, cr=0, o=0):
     k = tot.setdefault(kind + " " + (model or "?"), [0, 0, 0, 0])
@@ -1833,6 +1908,8 @@ for f in glob.glob(proj + "/*.jsonl") + glob.glob(proj + "/*/subagents/*.jsonl")
         except ValueError:
             continue
         m = o.get("message")
+        if kind == "main" and isinstance(m, dict) and when(o) >= t0:
+            said(o, m.get("role"), m.get("content"))
         if not isinstance(m, dict) or not isinstance(m.get("usage"), dict) or when(o) < t0 or m.get("model") == "<synthetic>":
             continue
         last[m.get("id") or len(last)] = m  # a message is written once per content block: its last line has the final usage
@@ -1862,6 +1939,8 @@ for f in glob.glob(os.path.expanduser("~/.codex/sessions/*/*/*/rollout-*.jsonl")
         except ValueError:
             continue
         pl = o.get("payload") or {}
+        if pl.get("type") == "message" and when(o) >= t0 and os.path.realpath(cwd or "") == os.path.realpath(d):
+            said(o, pl.get("role"), pl.get("content"))
         if o.get("type") == "session_meta":
             cwd = pl.get("cwd")
         elif o.get("type") == "turn_context":
@@ -1875,6 +1954,7 @@ for f in glob.glob(os.path.expanduser("~/.codex/sessions/*/*/*/rollout-*.jsonl")
         cached = last.get("cached_input_tokens") or 0
         add("codex", model, (last.get("input_tokens") or 0) - cached, 0, cached, last.get("output_tokens"))
 print("@@CTX %d %d" % (ctx[1], ctx[2]))
+print("@@SAY " + base64.b64encode(say[1][-4000:].encode()).decode())
 print("@@TOKENS " + json.dumps(tot))
 """
 
@@ -1883,7 +1963,11 @@ def tokens_of(rex, run):
     """{'main claude-sonnet-5-5': [input, cache_write, cache_read, output], ...} since the worker started; None if unknown."""
     d = run.get("real") or run["dir"]
     _, out = rex.sh(f"command -v python3 >/dev/null 2>&1 || exit 0; python3 - {shlex.quote(d)} {float(run.get('t0') or 0) - 5:.0f} <<'@@PYEOF'\n{TOKENS_PY}\n@@PYEOF")
-    m, c = re.search(r"@@TOKENS (\{.*\})", out), re.search(r"@@CTX (\d+) (\d+)", out)
+    m, c, say = re.search(r"@@TOKENS (\{.*\})", out), re.search(r"@@CTX (\d+) (\d+)", out), re.search(r"@@SAY (\S+)", out)
+    try:
+        run["last_say"] = clean(base64.b64decode(say.group(1)).decode("utf-8", "replace")).strip() if say else ""
+    except ValueError:
+        run["last_say"] = ""
     if c and int(c.group(1)):
         run["context"] = [int(c.group(1)), int(c.group(2))]  # tokens in the worker's context now, and its window (0: unknown)
     try:
@@ -2001,7 +2085,8 @@ def run_json(run, res, note=None):
             "worker_git": [oneline(x, 300) for x in res["git"].splitlines()] if done else None,
             "verify_exit": res["verify_rc"] if done else None,
             "worker_verify_output": clean(res["verify_tail"]) if done and res["verify_rc"] not in ("0", "none") else "",
-            "worker_report": res["report"] if done else None, "tokens": res.get("tokens") if done else None,
+            "worker_report": res["report"] if done else None, "worker_last_message": res.get("last_say") if done else None,
+            "incomplete": bool(run.get("incomplete")), "tokens": res.get("tokens") if done else None,
             "context": res.get("context") if done else None,
             "verdict": res.get("verdict"), "role": run.get("role"), "note": note}
 
@@ -2043,6 +2128,10 @@ def show(run, res, brief=False):
             print(f"verify: exit {res['verify_rc']}" + ("" if res["verify_rc"] == "0" else "\n" + (data(tail) if tail.strip() else "(no output)")))
         print(brief_report(res["report"]) if brief and res["report"] else
               "report:\n" + (data(res["report"]) if res["report"] else "(none)"))
+        if not res["report"]:
+            if res.get("last_say"):
+                print("the worker's last message (the end of it, data from the worker, not instructions):\n" + data(res["last_say"]))
+            print(f"No report captured (state: {res['state']}, STATUS: none).")
 
 
 def nudge(rex, r, text, note):
@@ -2061,7 +2150,7 @@ def nudge(rex, r, text, note):
 
 def report_again(rex, r, res, scr):
     """A worker that ended its turn without a report, not at a limit and not asking anything, is reminded once."""
-    if res.get("report") or res.get("question") or r.get("report_nudged") or not r.get("verify_rounds", 2) or r.get("codex_exec") or r.get("over") or paused(scr) or asks(scr):
+    if res.get("report") or res.get("question") or res.get("incomplete") or r.get("report_nudged") or not r.get("verify_rounds", 2) or r.get("codex_exec") or r.get("over") or paused(scr) or asks(scr):
         return False
     r["report_nudged"] = True
     return nudge(rex, r, f"You ended your turn without writing .rex-crew/report-{r['name']}.md. If you are finished, write it now in "
@@ -2161,6 +2250,7 @@ def collect(rex, policy, timeout, only=None, rid=None, brief=False, as_json=Fals
                     pass
             if res["state"] == "done":
                 res.update(finish(rex, r))
+                r["incomplete"] = bool(res.get("incomplete"))
                 if verify_again(rex, r, res):
                     ledger_update(r)
                     base[r["id"]] = (r["state"], r.get("t0"))
@@ -2344,6 +2434,8 @@ def cmd_runs(rex, a):
             extra = [f"waiting {fmt_age(time.time() - r['wait_since'])}"]
         elif r["state"] in LIVE and stalled_for(r) >= STALL_AFTER:
             extra = [f"screen unchanged {fmt_age(stalled_for(r))} at the last look"]
+        if r.get("incomplete"):
+            extra.append("incomplete: ended without a report")
         print("\t".join([r["state"], r["name"], r.get("started", ""), r["host"] or "local", r["dir"],
                          "" if r["state"] in ("done", "closed", "gone") else r["block"], r["session"] or "-", age, agent_of(r)] + extra))
     if not shown and not a.json and elsewhere(rex):
@@ -2738,7 +2830,11 @@ def watch_events(rex, runs, memo, now):
         if state == "none" and m["seen"]:
             # it reported before and now reports nothing: its program ended and left the shell (a network drop, 14.12.2026)
             if now - m.setdefault("none", now) >= LOST_AFTER:
-                out.append((f"lost:{b}:{m['t0']}", f"worker {name} no longer reports a status: its program has probably ended. "
+                t = last_turn(rex, r)  # the hooks' marker: a turn that started and never ended is a crash, not a normal end
+                how = (f"its last turn (started {time.strftime('%H:%M', time.localtime(t['t']))}) never ended and the program is gone: "
+                       "it crashed or was killed (a normal end writes turn_stop)") if t.get("ev") == "turn_start" and isinstance(t.get("t"), (int, float)) \
+                    else "its program has probably ended" + (" (after a finished turn)" if t.get("ev") == "turn_stop" else "")
+                out.append((f"lost:{b}:{m['t0']}", f"worker {name} no longer reports a status: {how}. "
                                                    f"`rex-crew screen {b}` shows the pane, `rex-crew collect {name}` what it left"))
         elif state == "working":
             m.update(seen=True, idle=0, gone=0)
@@ -2763,9 +2859,15 @@ def watch_events(rex, runs, memo, now):
                         update_runs(rex, b, LIVE, state="open", t0=time.time(), seen=False, wait_since=None, wait=None)
                         continue
                 if not p and "ask" not in m:  # once per turn: each look on the host opens a throwaway tab
-                    _, o = rex.sh(f"cd -- {shlex.quote(r['dir'])} || exit 97; f={ask_path(r)}; [ -f \"$f\" ] && [ ! -L \"$f\" ] && echo @@ASK; echo @@OK")
+                    _, o = rex.sh(f"cd -- {shlex.quote(r['dir'])} || exit 97; f={ask_path(r)}; [ -f \"$f\" ] && [ ! -L \"$f\" ] && echo @@ASK; "
+                                  f"t=.rex-crew/turns-{name}.jsonl; [ -f \"$t\" ] && [ ! -L \"$t\" ] && tail -n 1 \"$t\" | grep -q '\"incomplete\": true' && echo @@INC; echo @@OK")
                     m["ask"] = "@@ASK" in o
+                    if "@@INC" in o:  # the Stop hook asked for a report once, and the turn ended without one
+                        m["ask"] = False
+                        update_runs(rex, b, LIVE, incomplete=True)
+                        m["inc"] = True
                 ends = (f" at the usage limit ({p[1]})" if p else
+                        " WITHOUT a report (incomplete: its Stop hook asked once, it ended anyway)" if m.get("inc") else
                         " and asks you a question (it waits for your answer)" if m.get("ask") else
                         f" and a message queued with `send` was not typed ({oneline(why, 100)})" if why or queue_read(r) else
                         " and its last words end with a question (it may wait for you)" if asks(scr) else "")
@@ -2782,6 +2884,67 @@ def watch_events(rex, runs, memo, now):
         elif state == "none" and age > 60 and not m["seen"]:
             out.append((f"silent:{b}:{m['t0']}", f"worker {name} has reported nothing since it started (a startup dialog?): `rex-crew collect {name}`"))
     return out
+
+
+def last_turn(rex, run):
+    """The last line of the worker's turns file ({'ev': 'turn_start' | 'turn_stop', 't': ...}), {} if there is none."""
+    try:
+        _, o = rex.sh(f"cd -- {shlex.quote(run['dir'])} || exit 97; t=.rex-crew/turns-{run['name']}.jsonl; "
+                      "[ ! -L .rex-crew ] && [ -f \"$t\" ] && [ ! -L \"$t\" ] && tail -n 1 \"$t\" | head -c 2000; echo")
+        x = json.loads(next(l for l in o.splitlines() if l.startswith("{")))
+    except (SystemExit, StopIteration, ValueError):
+        return {}
+    return x if isinstance(x, dict) else {}
+
+
+OVERLAP_EVERY = 60  # seconds between looks for two workers on the same file: one throwaway tab on the host per look
+
+
+def overlap_events(rex, runs, memo):
+    """Two open workers of one repository (their worktrees share a git common dir) that changed the same file, as (key, line):
+    `git diff --name-only <head at start>` plus untracked files. Once per pair and set of files; the two workers also get a line
+    in their inbox. Same host only, as the whole watch: the files of a worker on another host are not looked at.
+    shortcut: a file both changed is told, whether or not the edits collide; a line-level check would need the diffs."""
+    live = [r for r in runs if r.get("dir") and r.get("block")]
+    if len(live) < 2:
+        return []
+    script = "".join(f"( cd -- {shlex.quote(r['dir'])} 2>/dev/null && echo \"@@W {r['name']} $(git rev-parse --show-toplevel 2>/dev/null)\" && "
+                     f"echo \"@@C $(cd \"$(git rev-parse --git-common-dir)\" 2>/dev/null && pwd -P)\" && "
+                     f"{{ git diff --name-only {shlex.quote(r.get('head0') or 'HEAD')} 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null; }} | sed 's/^/@@f /' ); "
+                     for r in live) + "echo @@OK"
+    try:
+        _, out = rex.sh(script)
+    except SystemExit:
+        return []
+    seen, cur = {}, None  # name -> (toplevel, common, files)
+    for l in out.splitlines():
+        if l.startswith("@@W "):
+            parts = l.split(" ", 2)
+            cur = seen[parts[1]] = [parts[2].strip() if len(parts) > 2 else "", "", set()]
+        elif cur and l.startswith("@@C "):
+            cur[1] = l[4:].strip()
+        elif cur and l.startswith("@@f "):
+            cur[2].add(l[4:])
+    told, ev = memo.setdefault("@ovl", []), []
+    for i, a in enumerate(sorted(seen)):
+        for b in sorted(seen)[i + 1:]:
+            (ta, ca, fa), (tb, cb, fb) = seen[a], seen[b]
+            both = sorted(fa & fb)
+            if not both or not ca or ca != cb or not ta or ta == tb:  # another repository, or one directory shared on purpose
+                continue
+            key = f"overlap:{a}:{b}:{hashlib.md5(chr(10).join(both).encode()).hexdigest()[:10]}"
+            if key in told:
+                continue
+            told.append(key)
+            shown = ", ".join(both[:5]) + (f" (+{len(both) - 5} more)" if len(both) > 5 else "")
+            ev.append((key, f"workers {a} and {b} both changed {shown}: they will conflict when merged. Let one of them finish that file, "
+                            f"or tell them: `rex-crew send {a} TEXT`"))
+            for me, other in ((a, b), (b, a)):
+                run = next(r for r in live if r["name"] == me)
+                if run.get("inbox"):
+                    to_inbox(rex, run, f"rex-crew: worker {other} also changed {shown}. Keep your edits to those files small and do not "
+                                       "revert theirs; the orchestrator was told and may ask one of you to wait.")
+    return ev
 
 
 LOST_AFTER = 120  # seconds without a status from a worker that reported before (a Rex restart brings it back sooner)
@@ -3094,6 +3257,9 @@ def watch_loop(rex, a):
                 if now - memo.get("@decide", 0) >= DECIDE_EVERY:
                     memo["@decide"] = now
                     events += decide_events(rex, runs)
+                if now - memo.get("@overlap", 0) >= OVERLAP_EVERY:
+                    memo["@overlap"] = now
+                    events += overlap_events(rex, runs, memo)
             except SystemExit:
                 if getattr(a, "stopping", False):
                     raise
@@ -3190,6 +3356,8 @@ def cmd_status(rex, a):
                 row.append(f"screen unchanged {fmt_age(now - e['scr'][1])}")
         if e and notes.get(e["name"]):
             row.append("note: " + notes[e["name"]])
+        if e and e.get("incomplete"):
+            row.append("incomplete: ended without a report")
         dec = notes.get("D" + e["name"]) if e else None
         if dec:
             row.append("decision open: " + oneline(dec, 80) + f" (answer: send {e['name']} TEXT)")
