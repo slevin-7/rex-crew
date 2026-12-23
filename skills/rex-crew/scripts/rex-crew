@@ -3065,6 +3065,16 @@ def watch_loop(rex, a):
     if c:  # this watch replaced itself with a new rex-crew: what it told stays told
         memo, told, first, pos, looked, end = c["memo"], set(c["told"]), c["first"], c["pos"], c["looked"], c["end"]
         missed = [tuple(x) for x in c["missed"]] if c.get("missed") is not None else None
+        if a.drive:  # the queue and the wave are read from the host each look; only what the drive decided is carried
+            d = c.get("drive")
+            if isinstance(d, dict) and d.get("plan") == a.drive:
+                a.drive_state.update(stopped=d.get("stopped"), done=bool(d.get("done")), idle=d.get("idle") or {})
+            else:  # a carry that cannot say where the drive was: never go on silently
+                a.drive_state["stopped"] = "watch restarted and could not carry the drive's state"
+                try:
+                    a.tell("[rex-crew watch] DRIVE STOPPED: watch restarted and could not carry the drive's state; check `rex-crew runs`, then start `watch --drive` again")
+                except OSError:
+                    pass
     sig, where = self_sig(), rex.host or "this machine"
     print(f"watching {len(mine(rex))} worker(s); messages go to {a.to or sock}", flush=True)
     while True:
@@ -3131,7 +3141,8 @@ def watch_loop(rex, a):
         if time.time() >= end:
             die(f"--timeout {a.timeout}s is over; workers still open: " + (", ".join(r["name"] for r in mine(rex)) or "none"), EXIT["timeout"])
         if self_sig() != sig:  # `git pull` brought a new rex-crew: no need to stop watch (and alarm) for it
-            restart_watch(rex, {"memo": memo, "told": sorted(told), "first": first, "pos": pos, "looked": looked, "end": end, "missed": missed})
+            restart_watch(rex, {"memo": memo, "told": sorted(told), "first": first, "pos": pos, "looked": looked, "end": end, "missed": missed,
+                                     **({"drive": {"plan": a.drive, **a.drive_state}} if a.drive else {})})
             sig = self_sig()  # the new file cannot run: go on with this one
         time.sleep(a.interval)
 

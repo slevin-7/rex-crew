@@ -253,6 +253,49 @@ class DriveWatch(GitBase):
         real.sleep(0.5)
         self.assertTrue(any("started a" in t for t in inbox.news()), inbox.texts())
 
+    def carry_run(self, drive):
+        """A watch started with a carry file from its former self (restart_watch), as REX_CREW_WATCH_CARRY says."""
+        sock = os.path.join(self.tmp.name, "c.sock")
+        inbox = tw.Inbox(sock)
+        self.addCleanup(inbox.close)
+        clock = [1_900_000_000.0]
+        for name, fn in (("time", lambda: clock[0]), ("sleep", lambda s: clock.__setitem__(0, clock[0] + s))):
+            m = mock.patch.object(self.mod.time, name, fn)
+            m.start(); self.addCleanup(m.stop)
+        repo = self.repo()
+        path = f"{self.tmp.name}/plan.json"
+        with open(path, "w") as f:
+            json.dump({"repo": repo, "base": git(repo, "branch", "--show-current"), "workers": [{"name": "a", "task": "t"}]}, f)
+        self.script("a", rec("working"))
+        carry = {"memo": {}, "told": [], "first": {}, "pos": {}, "looked": False, "end": clock[0] + 40, "missed": None}
+        if drive is not None:
+            carry["drive"] = {"plan": path, "stopped": "a conflict", "done": False, "idle": {}, **drive}
+        cp = self.mod.watch_state_path(self.mod.Rex(None, "s1", False)) + ".carry"
+        os.makedirs(os.path.dirname(cp), exist_ok=True)
+        with open(cp, "w") as f:
+            json.dump(carry, f)
+        with mock.patch.dict(os.environ, {"REX_CREW_WATCH_CARRY": cp}):
+            code, out, err = self.cli("watch", "--socket", sock, "--interval", "10", "--drive", path)
+        import time as real
+        real.sleep(0.5)
+        return inbox.news(), self.names_started()
+
+    def names_started(self):
+        return sorted(r["name"] for r in self.ledger_runs()) if os.path.exists(self.ledger) else []
+
+    def test_a_stopped_drive_stays_stopped_after_a_watch_restart(self):
+        news, started = self.carry_run({})
+        self.assertEqual(started, [])  # the carried "stopped" held: nothing was started
+
+    def test_a_drive_that_was_not_stopped_goes_on_after_a_watch_restart(self):
+        news, started = self.carry_run({"stopped": None})
+        self.assertEqual(started, ["a"])
+
+    def test_a_carry_without_the_drive_state_stops_the_drive_loudly(self):
+        news, started = self.carry_run(None)
+        self.assertEqual(started, [])
+        self.assertTrue(any("DRIVE STOPPED: watch restarted" in t for t in news), news)
+
 
 if __name__ == "__main__":
     unittest.main()
