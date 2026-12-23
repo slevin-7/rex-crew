@@ -142,9 +142,10 @@ which installs to a new directory: restart watch then. A host that does not answ
 2 minutes is told as "no longer reports a status" (its program ended, e.g. after a network drop); the worker's hooks
 write `turn_start` / `turn_stop` lines to `.rex-crew/turns-NAME.jsonl`, so a turn that started and never ended says
 "crashed or killed", one that ended says "after a finished turn". Every 60 s watch also compares what the open workers
-of one repository changed (`git diff --name-only` since their start, plus untracked files) and tells once per pair and
-file set when two changed the same file; both workers get a line in their inbox. Same host and session only, like the
-rest of watch. `status` hides rex-crew's own throwaway tabs (`crew-sh`).
+of one repository changed (`git diff --name-only` since their start, plus untracked files) and tells when two changed
+the same file, each file once per pair (a later message names only the new ones); both workers get a line in their inbox.
+Generated files are skipped: those marked `linguist-generated` in `.gitattributes`, and `watch --overlap-ignore GLOB`
+(repeatable, e.g. `'docs/*/handbuch/*'`). Same host and session only, like the rest of watch. `status` hides rex-crew's own throwaway tabs (`crew-sh`).
 
 ### Fan out from one plan, integrate afterwards
 
@@ -480,4 +481,4 @@ Tested on real hosts with codex-cli 0.159.3 and 0.172.0, both modes.
 
 - Plugins and hooks of the host's Claude Code apply to workers. Turn one off with
   `-- --settings '{"enabledPlugins":{"NAME@MARKET":false}}'`.
-- A worker started in a new folder asks whether to trust it. `--trust` confirms that dialog only if it names `DIR`. Claude Code then asks once more for every `--add-dir` directory (*Adding a new directory*); `--trust` confirms that one too, but only for a directory the call itself passed with `--add-dir`. These dialogs report no status: `watch` reads the screen and says `waits in a startup dialog` at once.
+- A worker started in a new folder asks whether to trust it. `--trust` confirms that dialog only if it names `DIR`; without it, `"$here/rex-crew" approve NAME` confirms it later, under the same check. Claude Code then asks once more for every `--add-dir` directory (*Adding a new directory*); `--trust` confirms that one too, but only for a directory the call itself passed with `--add-dir`. These dialogs report no status: `watch` reads the screen and says `waits in a startup dialog` at once.

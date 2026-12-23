@@ -6,7 +6,7 @@ status, answers routine permission prompts from a policy file, hands every other
 you, and returns each worker's written report plus what is actually on disk (git, a verify command).
 `run` is both for a single task. Standard library only. See README.md.
 """
-import html, argparse, io, base64, calendar, contextlib, glob, hashlib, json, os, posixpath, re, shlex, signal, socket, stat, subprocess, sys, tempfile, time
+import html, argparse, io, base64, calendar, contextlib, glob, fnmatch, hashlib, json, os, posixpath, re, shlex, signal, socket, stat, subprocess, sys, tempfile, time
 try:
     import fcntl
 except ImportError:  # no flock on this platform: updates are still atomic, just not serialized
@@ -185,7 +185,7 @@ def oneline(text, n):
 
 SELF = os.environ.get("REX_BLOCK", "")
 LEDGER = os.path.expanduser(os.environ.get("REX_CREW_STATE", "~/.local/state/rex-crew/runs.json"))
-VERSION = "0.12.0-beta"
+VERSION = "0.12.1-beta"
 # While this file exists, every rex call is appended to it (`touch` turns it on, `rm` off): for bug reports.
 DEBUG_LOG = os.path.join(os.path.dirname(LEDGER), "debug.log")
 STOP = os.path.join(os.path.dirname(LEDGER), "stop")  # the emergency stop: while it exists nothing is typed, approved or started
@@ -1136,6 +1136,9 @@ def codex_at_prompt(scr):
 def startup_stop(rex, run):
     """A startup dialog nobody here may answer: the screen goes back to the orchestrator, with the options it offers."""
     scr = rex.screen(run["block"], 14)
+    if agent_of(run) == "claude" and re.search(r"trust this folder|do you trust", scr, re.I):  # seen 23.12.2026: started without --trust, nobody knew the way out
+        scr += (f"\n(the folder-trust dialog: if this is the worker's directory, confirm it with `rex-crew approve {run['name']}`; "
+                "next time start with --trust)")
     return {"state": "blocked", "kind": "startup", "question": scr, "options": options_on(scr)}
 
 
@@ -2693,6 +2696,16 @@ def cmd_approve(rex, a):
         die(f"the open prompt does not match: {text}. Read it, then `rex-crew approve` without --match, or `rex-crew deny`", EXIT["blocked"])
     if rec.get("state") == "blocked" and agent_in_front(rex, a.block, rec)[0] is False:
         die(f"not approved: the agent in {a.block} has exited; its prompt is a leftover record. See `rex-crew screen {a.block}`", EXIT["gone"])
+    run = next((r for r in mine(rex, LIVE) if r["block"] == a.block), None)
+    asks_trust = lambda t: re.search(r"trust this folder|do you trust", t, re.I)
+    if run and agent_of(run) == "claude" and (asks_trust(text) or (not rec and asks_trust(rex.screen(a.block, 16)))):
+        # The folder-trust dialog of a worker started without --trust: approving it is that --trust, for this one dialog.
+        r = {**run, "trust": True, "trust_at": 0}
+        if not trust(rex, r):
+            die(f"not approved: the dialog does not name the worker's directory {run['dir']}. Read it with `rex-crew screen {a.block}`", EXIT["blocked"])
+        update_runs(rex, a.block, LIVE, approved=r.get("approved"), t0=r["t0"], trust_at=r["trust_at"])
+        print(f"approved once: {r['approved'][-1]}")
+        return
     if not approve_once(rex, a.block, text):
         die("no permission prompt open, or the worker is not Claude Code (this tool never presses keys in another agent's dialog). See `rex-crew status` for what the pane is doing", USAGE)
     for r in mine(rex, KEEPS_PANE):
@@ -2900,9 +2913,10 @@ def last_turn(rex, run):
 OVERLAP_EVERY = 60  # seconds between looks for two workers on the same file: one throwaway tab on the host per look
 
 
-def overlap_events(rex, runs, memo):
+def overlap_events(rex, runs, memo, ignore=()):
     """Two open workers of one repository (their worktrees share a git common dir) that changed the same file, as (key, line):
-    `git diff --name-only <head at start>` plus untracked files. Once per pair and set of files; the two workers also get a line
+    `git diff --name-only <head at start>` plus untracked files, without generated ones (linguist-generated in .gitattributes,
+    or a --overlap-ignore GLOB): those are rebuilt anyway and would only cry wolf. Once per pair and set of files; the two workers also get a line
     in their inbox. Same host only, as the whole watch: the files of a worker on another host are not looked at.
     shortcut: a file both changed is told, whether or not the edits collide; a line-level check would need the diffs."""
     live = [r for r in runs if r.get("dir") and r.get("block")]
@@ -2910,7 +2924,8 @@ def overlap_events(rex, runs, memo):
         return []
     script = "".join(f"( cd -- {shlex.quote(r['dir'])} 2>/dev/null && echo \"@@W {r['name']} $(git rev-parse --show-toplevel 2>/dev/null)\" && "
                      f"echo \"@@C $(cd \"$(git rev-parse --git-common-dir)\" 2>/dev/null && pwd -P)\" && "
-                     f"{{ git diff --name-only {shlex.quote(r.get('head0') or 'HEAD')} 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null; }} | sed 's/^/@@f /' ); "
+                     f"{{ git diff --name-only {shlex.quote(r.get('head0') or 'HEAD')} 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null; }} | git check-attr --stdin linguist-generated 2>/dev/null "
+                     f"| grep -Ev ': linguist-generated: (set|true)$' | sed 's/: linguist-generated: [^:]*$//; s/^/@@f /' ); "
                      for r in live) + "echo @@OK"
     try:
         _, out = rex.sh(script)
@@ -2924,7 +2939,8 @@ def overlap_events(rex, runs, memo):
         elif cur and l.startswith("@@C "):
             cur[1] = l[4:].strip()
         elif cur and l.startswith("@@f "):
-            cur[2].add(l[4:])
+            if not any(fnmatch.fnmatch(l[4:], g) for g in ignore):
+                cur[2].add(l[4:])
     told, ev = memo.setdefault("@ovl", []), []
     for i, a in enumerate(sorted(seen)):
         for b in sorted(seen)[i + 1:]:
@@ -2932,13 +2948,16 @@ def overlap_events(rex, runs, memo):
             both = sorted(fa & fb)
             if not both or not ca or ca != cb or not ta or ta == tb:  # another repository, or one directory shared on purpose
                 continue
-            key = f"overlap:{a}:{b}:{hashlib.md5(chr(10).join(both).encode()).hexdigest()[:10]}"
-            if key in told:
+            # Only files that newly overlap are news (23.12.2026: the same list again with one file more was mostly repetition).
+            new = [f for f in both if f"overlap:{a}:{b}:{f}" not in told]
+            if not new:
                 continue
-            told.append(key)
-            shown = ", ".join(both[:5]) + (f" (+{len(both) - 5} more)" if len(both) > 5 else "")
-            ev.append((key, f"workers {a} and {b} both changed {shown}: they will conflict when merged. Let one of them finish that file, "
-                            f"or tell them: `rex-crew send {a} TEXT`"))
+            told.extend(f"overlap:{a}:{b}:{f}" for f in new)
+            key = f"overlap:{a}:{b}:{hashlib.md5(chr(10).join(new).encode()).hexdigest()[:10]}"
+            shown = ", ".join(new[:5]) + (f" (+{len(new) - 5} more)" if len(new) > 5 else "")
+            known = len(both) - len(new)
+            ev.append((key, f"workers {a} and {b} both changed {shown}" + (f" (and {known} file(s) told before)" if known else "") +
+                            f": they will conflict when merged. Let one of them finish that file, or tell them: `rex-crew send {a} TEXT`"))
             for me, other in ((a, b), (b, a)):
                 run = next(r for r in live if r["name"] == me)
                 if run.get("inbox"):
@@ -3271,7 +3290,7 @@ def watch_loop(rex, a):
                     events += decide_events(rex, runs)
                 if now - memo.get("@overlap", 0) >= OVERLAP_EVERY:
                     memo["@overlap"] = now
-                    events += overlap_events(rex, runs, memo)
+                    events += overlap_events(rex, runs, memo, getattr(a, "overlap_ignore", None) or ())
                 if a.drive:
                     lines += drive_step(rex, a)
             except SystemExit:
@@ -4421,6 +4440,9 @@ def main():
                     "the reset time it showed (once; a reset on another day is left to you)")
     wa.add_argument("--drive", metavar="PLAN", help="autopilot for a fanout plan: when a wave is done, integrate it (the plan's verify) and start the next; "
                     "stops and tells you at a conflict, a failed verify, a blocked worker or a question. Never pushes")
+    wa.add_argument("--overlap-ignore", action="append", metavar="GLOB", help="files two workers may both change without a warning "
+                    "(repeatable, matched against the repository path, e.g. 'docs/*/handbuch/*'); files marked linguist-generated "
+                    "in .gitattributes are skipped anyway")
     wa.add_argument("--max-workers", type=int, default=10, metavar="N", help="with --drive: at most N workers at once, the rest waits in a queue (default 10)")
     sc = sub.add_parser("screen", help="the last visible lines of a worker's pane")
     sc.add_argument("block"); sc.add_argument("lines", nargs="?", type=int, default=25)

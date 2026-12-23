@@ -74,6 +74,22 @@ class Real(Base):
         self.assertEqual(code, 2)
         self.assertEqual(self.sent(), [])
         self.assertIn(d, out)
+        self.assertIn("rex-crew approve w1", out)  # the way out is named (23.12.2026)
+
+    def test_approve_confirms_the_trust_dialog_of_a_worker_started_without_trust(self):
+        d = self.start("w1", [rec("blocked", "permission", "trust this folder")])
+        self.set_output("w1", f"Do you trust the files in {d}?\n1. Yes, proceed\n2. No, exit\n")
+        code, out, err = self.cli("approve", "w1")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([s["value"] for s in self.sent() if s["kind"] == "key"], ["down", "enter"])
+        self.assertIn(f"folder trust: {d}", out)
+
+    def test_approve_refuses_a_trust_dialog_for_another_directory(self):
+        self.start("w1", [rec("blocked", "permission", "trust this folder")])
+        self.set_output("w1", "Do you trust the files in /somewhere/else?\n1. Yes, proceed\n2. No, exit\n")
+        code, out, err = self.cli("approve", "w1")
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(self.sent(), [])
 
     # (3) a worker's question
     def test_answer_digit_is_typed_and_unicode_digits_are_not_options(self):

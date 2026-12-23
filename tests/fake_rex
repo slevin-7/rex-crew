@@ -157,7 +157,7 @@ def dispatch(argv):
         o, _ = opts(argv[1:], {"-s", "-b"})
         blk = live(st, o["-b"])
         out = blk["output"]
-        last = blk.get("last") or {}
+        last = blk.get("last") if isinstance(blk.get("last"), dict) else {}  # the fuzz writes odd records: the screen does not depend on them
         if last.get("state") == "blocked" and last.get("kind") == "permission" and not re.search(r"(?m)^\W{0,6}[1-9]\.\s", out):
             out += "\n❯ 1. Yes\n  2. Yes, and don't ask again for this command\n  3. No\n"  # Claude Code's permission dialog
         if blk.get("typed") and not os.environ.get("FAKE_REX_NO_ECHO"):

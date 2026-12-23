@@ -180,6 +180,47 @@ class Overlap(WatchBase):
         self.watch("--timeout", "100")
         self.assertIn("both changed new.txt", self.inbox.news()[0])
 
+    def test_a_file_more_tells_only_that_file(self):
+        # One watch keeps its memo; the overlap check itself is called twice with it (23.12.2026: the same list again was noise).
+        files = {"w1": ["shared.txt"], "w2": ["shared.txt"]}
+
+        class Rex:
+            def sh(self, script):
+                return 0, "".join(f"@@W {n} /wt/{n}\n@@C /repo/.git\n" + "".join(f"@@f {x}\n" for x in fs) for n, fs in files.items())
+        runs = [{"name": n, "dir": f"/wt/{n}", "block": f"b{n}"} for n in files]
+        memo = {}
+        first = self.mod.overlap_events(Rex(), runs, memo)
+        self.assertIn("both changed shared.txt:", first[0][1])
+        files["w1"].append("rules.go"); files["w2"].append("rules.go")
+        second = self.mod.overlap_events(Rex(), runs, memo)
+        self.assertEqual(len(second), 1, second)
+        self.assertIn("both changed rules.go (and 1 file(s) told before)", second[0][1])
+        self.assertEqual(self.mod.overlap_events(Rex(), runs, memo), [])
+        self.assertEqual(self.mod.overlap_events(Rex(), runs, memo, ("rules*",)), [])
+
+    def test_generated_files_and_ignored_globs_are_not_overlaps(self):
+        one, two = self.repo()
+        self.script("w1", rec("working"))
+        self.script("w2", rec("working"))
+        self.cli("start", "w1", one, self.task)
+        self.cli("start", "w2", two, self.task)
+        for wt in (one, two):
+            with open(f"{wt}/.gitattributes", "w") as f:  # untracked: check-attr reads the worktree's file
+                f.write("gen.html linguist-generated\n")
+            os.makedirs(f"{wt}/docs/hb", exist_ok=True)
+            for p in ("gen.html", "docs/hb/x.html"):
+                with open(f"{wt}/{p}", "w") as f:
+                    f.write(wt)
+        self.watch("--timeout", "100", "--overlap-ignore", "docs/*", "--overlap-ignore", ".gitattributes")
+        self.assertEqual(self.inbox.news(), [])
+        for wt in (one, two):
+            with open(f"{wt}/shared.txt", "a") as f:
+                f.write("b\n")
+        self.watch("--timeout", "100", "--overlap-ignore", "docs/*", "--overlap-ignore", ".gitattributes")
+        news = self.inbox.news()
+        self.assertIn("both changed shared.txt", news[0])
+        self.assertNotIn("gen.html", news[0])
+
 
 class Turns(WatchBase):
     def start(self, d, *records):
