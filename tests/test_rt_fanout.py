@@ -314,7 +314,8 @@ class TestDocumentedPlan(GitBase):
     def test_the_plan_in_the_docs_is_accepted_by_the_loader(self):
         import re
         root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-        for doc in (os.path.join(root, "README.md"), os.path.join(root, "skills", "rex-crew", "SKILL.md")):
+        for doc in (os.path.join(root, "README.md"), os.path.join(root, "skills", "rex-crew", "SKILL.md"),
+                    os.path.join(root, "skills", "rex-crew", "references", "fanout.md")):
             with open(doc) as f:
                 blocks = re.findall(r"```jsonc\n(.*?)```", f.read(), re.S)
             self.assertEqual(len(blocks), 1, doc)

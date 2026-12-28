@@ -7,7 +7,9 @@
     "^Bash: (\\S+=\\S* )*(rtk (proxy )?)?(rm|sudo|curl|wget|ssh|scp|chmod|chown|kill|open|osascript)(\\s|$)",
     "git (push|reset|clean|checkout|rebase|stash|config|remote)",
     "`|\\$\\(",
-    "(^|[/~ ])(\\.ssh|\\.aws|\\.gnupg|\\.netrc|\\.env\\b|\\.config/gh|Keychains)|id_(rsa|ed25519)|credentials|secrets?\\b|/etc/",
+    "(^|[/~ :='\"])(\\.ssh|\\.aws|\\.gnupg|\\.netrc|\\.npmrc|\\.pypirc|\\.kube|\\.docker|\\.azure|\\.codex/auth|\\.env\\b|\\.config/(gh|gcloud)|Keychains)|id_(rsa|ed25519)|credentials|secrets?\\b|/etc/",
+    "\\bgit commit\\b.*\\s(--no-v\\S*|-[aqsv]*n[A-Za-z]*)(\\s|$)",
+    "\\bgo (test|build)\\b.*\\s--?(exec|toolexec|vettool)(=|\\s|$)",
     "\\s--(ou|out|outp|outpu|output|pre|pre-glob|ext\\S*|textc\\S*|open-files-in-pager|compress-program)(=|\\s|$)",
     "\\bsort\\b[^|;&]*\\s-[A-Za-z]*o",
     "\\buniq\\b(\\s+-\\S+)*\\s+[^\\s|;&]+\\s+[^\\s|;&]+"

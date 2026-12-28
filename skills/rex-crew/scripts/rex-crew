@@ -156,6 +156,25 @@ def flag_value(args, *flags):
     return found
 
 
+def bypasses_permissions(args):
+    """The argument that would start a Claude Code worker without permission prompts, else None."""
+    for i, x in enumerate(args):
+        flag, eq, value = x.partition("=")
+        value = value if eq else (args[i + 1] if i + 1 < len(args) else "")
+        if flag in ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"):
+            return flag
+        if flag == "--permission-mode" and value == "bypassPermissions":
+            return "--permission-mode bypassPermissions"
+        if flag == "--settings":
+            try:
+                mode = json.loads(value)["permissions"]["defaultMode"]
+            except (ValueError, KeyError, TypeError, RecursionError):  # a file on the host, or no such key
+                continue
+            if mode == "bypassPermissions":
+                return "--settings with defaultMode bypassPermissions"
+    return None
+
+
 def model_rank(name):
     return next((i for i, f in enumerate(("haiku", "sonnet", "opus", "fable")) if f in str(name).lower()), None)
 
@@ -221,7 +240,7 @@ def oneline(text, n):
 
 SELF = os.environ.get("REX_BLOCK", "")
 LEDGER = os.path.expanduser(os.environ.get("REX_CREW_STATE", "~/.local/state/rex-crew/runs.json"))
-VERSION = "0.13.0-beta"
+VERSION = "0.14.0-beta"
 # While this file exists, every rex call is appended to it (`touch` turns it on, `rm` off): for bug reports.
 DEBUG_LOG = os.path.join(os.path.dirname(LEDGER), "debug.log")
 STOP = os.path.join(os.path.dirname(LEDGER), "stop")  # the emergency stop: while it exists nothing is typed, approved or started
@@ -1595,6 +1614,9 @@ def start(rex, a, agent_args):
     budget = parse_budget(a.budget) if getattr(a, "budget", None) else None
     agent, hooks = getattr(a, "agent", None) or "claude", getattr(a, "codex_hooks", None)
     check_agent(agent, hooks)
+    if agent == "claude" and bypasses_permissions(agent_args):
+        die(f"{bypasses_permissions(agent_args)}: workers never run with permissions bypassed; "
+            "use --permission-mode acceptEdits and a --policy", USAGE)
     at_least_one(a.verify_timeout, "--verify-timeout")
     if getattr(a, "effort", None) not in (None, *EFFORTS):
         die(f"--effort {str(a.effort)[:20]!r}: use one of {', '.join(EFFORTS)}", USAGE)
@@ -1740,7 +1762,7 @@ def launch(rex, a, agent_args, task, claim):
         agent_args = ["--effort", eff, *agent_args]
     if eff and agent == "codex" and not any("model_reasoning_effort" in x for x in agent_args):
         agent_args = ["-c", f'model_reasoning_effort="{"xhigh" if eff == "max" else eff}"', *agent_args]
-    if claim.get("plan_first") and agent == "claude" and not has("--permission-mode", "--dangerously-skip-permissions"):
+    if claim.get("plan_first") and agent == "claude" and not has("--permission-mode"):
         agent_args = ["--permission-mode", "plan", *agent_args]  # the plan comes back as Claude Code's own approval dialog
     ch = getattr(a, "codex_hooks", None)  # "trust": the host's own hooks may run unreviewed anyway, so the inbox may come
     if agent == "codex" and not exec_mode and (ch == "trust" or (not ch and not claim.get("own_hooks"))) and not has(
@@ -3735,6 +3757,9 @@ def load_plan(path):
                 bad(f'worker {n}: "agent_args" must be a list of strings, one per argument')
         else:  # the plan's arguments are for the plan's agent: another kind of worker would not understand them
             w["agent_args"] = p["agent_args"] if w["agent"] == p["agent"] else []
+        if w["agent"] == "claude" and bypasses_permissions(w["agent_args"]):
+            bad(f'worker {n}: {bypasses_permissions(w["agent_args"])}: workers never run with permissions bypassed; '
+                "use --permission-mode acceptEdits and a --policy")
         for k in ("role", "budget"):
             if w.setdefault(k, p[k]) is not None and not isinstance(w[k], str):
                 bad(f'worker {n}: "{k}" must be a string')

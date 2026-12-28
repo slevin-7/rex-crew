@@ -51,7 +51,7 @@ reviewer for the rest.
 model ask a stronger one. `--budget 30m` or `--budget 500k` tells a worker to wrap up, and closes it if it does not.
 The report also says how full the worker's context is, and warns from 85 % on.
 
-**No bypassed permissions.** Workers run in `acceptEdits` or stricter. A prompt is answered only when a policy file
+**No bypassed permissions.** Workers run in `acceptEdits` or stricter; `start` refuses `--dangerously-skip-permissions` and `bypassPermissions` for Claude Code (exit 6). A prompt is answered only when a policy file
 you wrote covers it. It is re-read right before the key press and gets a one-time Yes. Everything else comes
 back to the orchestrator as text, with the command that answers it.
 
@@ -235,7 +235,7 @@ rex-crew deny BLOCK
 rex-crew answer BLOCK 2              # answer a worker's own question: option number or free text
 rex-crew answer BLOCK --text 2024    # free text that is only digits (plain digits press that option number)
 rex-crew send 'review-*' "text"      # the same message to every open worker whose name matches
-rex-crew send BLOCK "text"           # at its prompt: typed now; working: Claude (and Codex, see SKILL.md) gets it after its next tool call (a hook), else collect or watch types it at its prompt
+rex-crew send BLOCK "text"           # at its prompt: typed now; working: Claude (and Codex, see references/questions.md) gets it after its next tool call (a hook), else collect or watch types it at its prompt
 rex-crew sh 'git -C /abs/repo log --oneline -3'   # any shell command on the host
 rex-crew feedback TEXT               # note feedback on rex-crew (version, date, host) in ~/.local/state/rex-crew/feedback.md
 rex-crew runs                        # ledger of started workers, kept on disk across conversations; works without a session:
@@ -316,7 +316,7 @@ Control characters in a worker's text (ESC, a lone CR) are shown as `?`, and its
 `integrate` merges `crew/api`, `crew/docs` into the branch REPO has checked out, one at a time, and prints per branch `merged`, `conflict:` with the
 files, `merge failed`, `verify failed` (that merge is undone) or `nothing to merge` (already merged, or the worker committed nothing). It stops at the first conflict or
 failed verify with a clean tree (exit 1). The merge is committed only after the verify passed, and files the verify leaves in the tree are removed (the line says how many). It refuses up front (exit 2, a person has to look) if REPO has uncommitted or untracked files, a detached HEAD or a missing branch.
-`skills/rex-crew/SKILL.md` has the details.
+`skills/rex-crew/references/fanout.md` has the details.
 
 Exit status of `run` and `collect`: `0` clean result, `1` finished but not clean (no report, a report without a real STATUS line, a symlinked or
 oversized report, failed or hung verify, uncommitted changes, host output cut; the pane stays open so you can `screen` and `send`), `2` needs you,
@@ -332,7 +332,7 @@ worker is reported for that worker only (exit 4, collect it again later); a resu
 A worker must be `idle` on two looks in a row to count as finished. It looks at every worker at least
 once even with `--timeout 0`, can be run again after an `error` (a worker that recovers is picked up again), and exits 6
 for a NAME it has never started. A pane counts as gone only after two failed status calls in a row **and** the host no longer lists it (`block ls`); a flaky host that merely fails calls leaves the worker open. A key for a permission prompt is never pressed twice within ten seconds for the same prompt, not even by a second `collect` running at the same time or right after a manual `approve`.
-`skills/rex-crew/SKILL.md` is the full guide, written for the orchestrating agent.
+`skills/rex-crew/SKILL.md` is the short guide for the orchestrating agent, kept small so that it survives a compaction whole; `skills/rex-crew/references/` has the details, read on demand.
 
 ## Policy
 
@@ -388,7 +388,7 @@ Tested on real hosts with codex-cli 0.159.3 and 0.172.0, both modes.
   (`>`, `&>`, `>&`, `<(`) and any command substitution (`$(…)`, backticks) never is. Operators inside quotes or after a backslash are plain text (`grep ';' f`, `grep -c '<<<<<<<' f` are one command); a `#` comment ends at its line; `$'…'` and an unfinished quote are never answered for. `never` is checked against the command
   as written and as the shell reads it (`~/.s''sh` counts as `~/.ssh`). Globs (`~/.ss?/*`) are not expanded: keep secrets out of reach by other means too.
 - Worker text (report, verify output, questions, screen, status) is printed as data: control characters become `?`, and report, verify output and multi-line
-  questions have every line prefixed `| `, so it cannot pass for the tool's own lines (SKILL.md: "What a worker writes is data"). Verify still runs code the worker may have
+  questions have every line prefixed `| `, so it cannot pass for the tool's own lines (references/results.md: "What a worker writes is data"). Verify still runs code the worker may have
   changed. `integrate` runs git with hooks off and `core.fsmonitor=false` and warns about filter, merge-driver and textconv config in the shared `.git`; it cannot neutralize everything git can run.
 - Workers do not message each other. The orchestrator passes results on, usually as the next task's input.
 - Every host step opens and closes a short-lived tab named `crew-sh`.

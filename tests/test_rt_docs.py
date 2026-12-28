@@ -1,6 +1,6 @@
 """Red-team tests: the documentation (README.md, SKILL.md, --help, error texts) against the code.
 Run: python3 -m unittest tests/test_rt_docs.py"""
-import io, json, os, re, shlex, subprocess, sys, unittest
+import glob, io, json, os, re, shlex, subprocess, sys, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -9,6 +9,7 @@ from test_rex_crew import Base, rec, HERE
 ROOT = os.path.join(HERE, "..")
 README = open(os.path.join(ROOT, "README.md")).read()
 SKILL = open(os.path.join(ROOT, "skills", "rex-crew", "SKILL.md")).read()
+REFS = {os.path.basename(p): open(p).read() for p in glob.glob(os.path.join(ROOT, "skills", "rex-crew", "references", "*.md"))}
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
 
 
@@ -56,7 +57,7 @@ class TestDocExamplesParse(Base):
 
     def test_every_command_line_in_the_docs_parses(self):
         n = 0
-        for name, doc in (("README", README), ("SKILL", SKILL)):
+        for name, doc in (("README", README), ("SKILL", SKILL), *REFS.items()):
             for words in doc_commands(doc):
                 if words[0] in ("selftest", "--version"):  # both answer before the parser returns
                     continue
@@ -99,6 +100,15 @@ class TestDocExamplesParse(Base):
         self.assertIn("selftest", out.getvalue())
 
 
+class TestSkillSize(unittest.TestCase):
+    def test_skill_survives_a_compaction_whole(self):
+        # Claude Code keeps only the first 5000 tokens of a skill after a compaction: at 3 characters each, 15000.
+        self.assertLess(len(SKILL), 15000)
+
+    def test_every_reference_is_listed_and_exists(self):
+        self.assertEqual(set(re.findall(r"references/([a-z]+\.md)", SKILL)), set(REFS))
+
+
 class TestDocTables(Base):
     def test_skill_exit_table_matches_exit(self):
         rows = re.findall(r"^\| (\d) \| `?([a-z]+)`? \|", SKILL, re.M)
@@ -112,7 +122,7 @@ class TestDocTables(Base):
             self.assertIn("`%d`" % code, line)
 
     def test_documented_policies_are_valid_and_not_unsafe(self):
-        for doc in (README, SKILL):
+        for doc in (README, SKILL, *REFS.values()):
             for block in fences(doc, "json"):
                 p = json.loads(block)
                 for pat in p["approve"] + p["never"]:
