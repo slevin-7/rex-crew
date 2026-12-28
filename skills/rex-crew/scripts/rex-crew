@@ -145,6 +145,38 @@ def parse_budget(text, what="--budget"):
     return {"tokens": int(n * {"k": 1000, "M": 1000000}[u]), "text": text.strip()}
 
 
+def flag_value(args, *flags):
+    """The last value of `--flag V` or `--flag=V` among the agent's arguments, else None."""
+    found = None
+    for i, x in enumerate(args):
+        if x in flags and i + 1 < len(args):
+            found = args[i + 1]
+        elif x.startswith(tuple(f + "=" for f in flags)):
+            found = x.split("=", 1)[1]
+    return found
+
+
+def model_rank(name):
+    return next((i for i, f in enumerate(("haiku", "sonnet", "opus", "fable")) if f in str(name).lower()), None)
+
+
+def dearer(a, meta, agent_args, same):
+    """(what the role says, what the command line forces) for every setting that costs more than the role's; unknown names are not judged."""
+    pairs = []
+    if same:
+        for key, flag, suffix in (("model", flag_value(agent_args, "--model", "-m"), ""),
+                                  ("subagent_model", getattr(a, "subagent_model", None), " subagents"),
+                                  ("advisor", getattr(a, "advisor", None), " advisor")):
+            have, got = model_rank(meta.get(key, "")), model_rank(flag or "")
+            if have is not None and got is not None and got > have and not (key == "model" and getattr(a, "tool_model", False)):
+                pairs.append((meta[key] + suffix, oneline(flag, 40) + suffix))
+    efforts = [e for e in (getattr(a, "effort", None), flag_value(agent_args, "--effort")) if e in EFFORTS]
+    top = max(efforts, key=EFFORTS.index, default=None)
+    if top and meta.get("effort") and EFFORTS.index(top) > EFFORTS.index(meta["effort"]):
+        pairs.append((meta["effort"], top))
+    return pairs
+
+
 def apply_role(a, agent_args):
     """Fill what the command line left open from the role; the command line always wins. Returns the agent arguments."""
     role = load_role(a.role)
@@ -153,6 +185,10 @@ def apply_role(a, agent_args):
     if getattr(a, "agent", None) is None and "agent" in meta:
         a.agent = meta["agent"]
     same = (a.agent or "claude") == meta.get("agent", "claude")  # models name one agent's models: another agent gets none
+    pairs = dearer(a, meta, agent_args, same)  # before the role fills what the command line left open
+    a.forced = "/".join(got for _, got in pairs) or None
+    if pairs:
+        warn(f"{a.name}: role {a.role}: {'/'.join(have for have, _ in pairs)}, you forced {a.forced}")
     for k in ("subagent_model", "advisor", "budget"):
         if getattr(a, k, None) is None and meta.get(k) and (same or k == "budget"):
             setattr(a, k, meta[k])
@@ -185,11 +221,12 @@ def oneline(text, n):
 
 SELF = os.environ.get("REX_BLOCK", "")
 LEDGER = os.path.expanduser(os.environ.get("REX_CREW_STATE", "~/.local/state/rex-crew/runs.json"))
-VERSION = "0.12.2-beta"
+VERSION = "0.13.0-beta"
 # While this file exists, every rex call is appended to it (`touch` turns it on, `rm` off): for bug reports.
 DEBUG_LOG = os.path.join(os.path.dirname(LEDGER), "debug.log")
 STOP = os.path.join(os.path.dirname(LEDGER), "stop")  # the emergency stop: while it exists nothing is typed, approved or started
 REPORT_MAX = 100000  # bytes of the worker's report that are read back
+DIFF_MAX = 60000  # bytes of the changed-file list `review --by-risk` reads; a longer one gets the strong review
 ASK_MAX = 4000  # bytes of a worker's question file that are read back
 NOTE_MAX = 200  # bytes of a worker's progress note shown in status
 WAIT_AFTER = 120  # seconds a prompt may be open before collect says LONG WAIT (--waiting-after)
@@ -1631,6 +1668,7 @@ def start(rex, a, agent_args):
                  "preamble": getattr(a, "preamble_path", None) or (os.path.abspath(os.path.expanduser(a.preamble)) if getattr(a, "preamble", None) else None),
                  "plan_first": bool(getattr(a, "plan_first", False)), "verify_rounds": getattr(a, "verify_rounds", 2),
                  "review_of": getattr(a, "review_of", None),
+                 "forced": getattr(a, "forced", None), "why": getattr(a, "why", None), "by_risk": getattr(a, "by_risk", False),
                  "task_head": getattr(a, "task_text", "")}  # what a reviewer is told the worker was asked
         ledger_update(claim, locked=True)
     try:
@@ -1827,6 +1865,8 @@ def finish(rex, run):
         incomplete = bool(not report and json.loads(part(m + "TURN", m + "ASK")).get("incomplete"))
     except (ValueError, AttributeError):
         incomplete = False
+    # what `review --by-risk` may skip a reviewer on: the commit the verify passed on, with nothing uncommitted
+    run["verified"] = head.group(1) if head and rc and rc.group(1) == "0" and re.search(r"dirty 0\b", git) else None
     res = {"report": report, "git": git, "incomplete": incomplete,
            "verify_tail": part(m + "VOUT", m + "VRC") if verify else "", "verify_rc": rc.group(1) if rc else "unknown"}
     # "done" only means the turn ended. Say plainly when the result is not clean.
@@ -2425,7 +2465,7 @@ def cmd_runs(rex, a):
     for r in shown[-a.last:]:
         t0 = r.get("t0")
         if a.json:
-            emit_json({"state": r["state"], "name": r["name"], "agent": agent_of(r), "started": r.get("started", ""), "host": r["host"], "dir": r["dir"],
+            emit_json({**{k: r[k] for k in ("forced", "why") if r.get(k)}, "state": r["state"], "name": r["name"], "agent": agent_of(r), "started": r.get("started", ""), "host": r["host"], "dir": r["dir"],
                        "block": "" if r["state"] in ("done", "closed", "gone") else r["block"], "session": r["session"],
                        "age_seconds": int(max(0, time.time() - t0)) if isinstance(t0, (int, float)) else None})
             continue
@@ -2439,6 +2479,8 @@ def cmd_runs(rex, a):
             extra = [f"screen unchanged {fmt_age(stalled_for(r))} at the last look"]
         if r.get("incomplete"):
             extra.append("incomplete: ended without a report")
+        if r.get("forced") or r.get("why"):
+            extra.append((f"forced {r['forced']}" if r.get("forced") else "") + (f" (why: {oneline(r['why'], 80)})" if r.get("why") else ""))
         print("\t".join([r["state"], r["name"], r.get("started", ""), r["host"] or "local", r["dir"],
                          "" if r["state"] in ("done", "closed", "gone") else r["block"], r["session"] or "-", age, agent_of(r)] + extra))
     if not shown and not a.json and elsewhere(rex):
@@ -3910,6 +3952,61 @@ def finished_worker(rex, name, what):
     return done[-1]
 
 
+RISK_FILE = os.path.expanduser("~/.config/rex-crew/risky-paths")  # one regex per line, adds to RISKY; never read from a checkout
+RISKY = (r"auth|login|passw|secret|token|credential|permission|perms|polic|access|(^|[/_.-])acl|session|crypt|migrat|delete|destroy|purge|wipe"
+         r"|truncate|backup|secur|\.sql$|(^|/)\.env|\.(pem|key)$")
+# instructions to agents, build inputs and CI config look like text but change what runs
+NOT_DOCS = (r"(^|/)(skill|claude|agents|gemini)\.md$|(^|/)(roles|skills|agents|commands|prompts|\.claude|\.codex|\.github)/"
+            r"|(^|/)(requirements|constraints)[^/]*\.txt$|(^|/)cmakelists\.txt$")
+DOCS = r"\.(md|rst|txt|adoc)$"
+TESTS = (r"(?i:(^|/)(test_[^/]*\.py|[^/]*(_test|_spec|\.test|\.spec)\.(py|js|jsx|ts|tsx|go|rb|rs|dart|java|kt|swift|cs|php|ex|exs))$)"
+         r"|[a-z0-9]Tests?\.(java|kt|swift|cs)$")
+
+
+def safe_change(status, path):
+    """Docs, texts or tests only. A deleted test is not safe: the green verify no longer checks what it did."""
+    if re.search(NOT_DOCS, path, re.I):
+        return False
+    if re.search(DOCS, path, re.I):
+        return True
+    return status != "D" and bool(re.search(TESTS, path))
+
+
+def risk_patterns():
+    try:
+        with open(RISK_FILE, encoding="utf-8") as f:
+            own = [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
+    except FileNotFoundError:
+        own = []
+    except (OSError, UnicodeDecodeError) as e:
+        die(f"cannot read {RISK_FILE}: {e}", USAGE)
+    try:
+        return [re.compile(p, re.I) for p in [RISKY, *own]]
+    except re.error as e:
+        die(f"{RISK_FILE}: not a regular expression: {e}", USAGE)
+
+
+def risk_of(rex, w, base, tip):
+    """('strong' | 'none' | 'normal', the files that decided it). Judged by path only; in doubt the higher tier."""
+    patterns = risk_patterns()
+    _, out = rex.sh(f"cd -- {shlex.quote(w['dir'])} || exit 97; x=$(mktemp) || exit 1; "
+                    f"git -c core.fsmonitor=false diff --no-renames --name-status -z {shlex.quote(base)} {tip} >\"$x\" && "
+                    f"echo \"@@SIZE $(wc -c <\"$x\" | tr -d ' ')\" && echo \"@@DIFF $(head -c {DIFF_MAX} \"$x\" | base64 | tr -d '\\n')@@\"; rm -f \"$x\"; "
+                    f"echo \"@@DIRTY $(git -c core.fsmonitor=false status --porcelain --untracked-files=all | wc -l | tr -d ' ')\"")
+    hit, size = re.search(r"@@DIFF ([A-Za-z0-9+/=\s]*)@@", out), re.search(r"@@SIZE (\d+)", out)
+    if not hit or not size or int(size.group(1)) > DIFF_MAX:  # a risky path could be in the part not read
+        return "strong", []
+    parts = base64.b64decode(re.sub(r"\s", "", hit.group(1))).decode("utf-8", "replace").split("\0")
+    changes = list(zip(parts[0::2], parts[1::2]))
+    risky = [p for _, p in changes if any(x.search(p) for x in patterns)]
+    if risky:
+        return "strong", risky
+    clean_tree = re.search(r"@@DIRTY 0\b", out)
+    if changes and clean_tree and w.get("verified") == tip and all(safe_change(s, p) for s, p in changes):
+        return "none", [p for _, p in changes]
+    return "normal", [p for s, p in changes if not safe_change(s, p)]
+
+
 def cmd_review(rex, a):
     """A fresh reviewer for a finished worker's branch, in the worker's own checkout: a new pane every time, so a second
     round never anchors on the first. integrate --require-review merges only branches whose current tip passed.
@@ -3942,13 +4039,34 @@ def cmd_review(rex, a):
     # from the ledger, not from the checkout: the worker could have rewritten its task file to steer its own review
     task = (w.get("task_head") or "(not on record)").strip()
     body = REVIEW_TASK.format(branch=tip.group(2) or "HEAD", base=base, tip=tip.group(1), task=task).encode()
+    strong = False
+    if getattr(a, "by_risk", False):
+        tier, files = risk_of(rex, w, base, tip.group(1))
+        # --base could leave earlier commits out, and a real review of this tip (a failed one above all) is never waived
+        if tier == "none" and (a.base or latest_reviews(rex, a.name, tip.group(1))):
+            tier = "normal"
+        listed = data("\n".join(files[:40] + ([f"... {len(files) - 40} more"] if len(files) > 40 else [])), "  ") if files else ""
+        if tier == "none":
+            w["review_waived"] = tip.group(1)
+            ledger_update(w)
+            print(f"no reviewer needed: docs/tests only, verify passed on {tip.group(1)[:12]} (integrate --require-review accepts this commit)\n{listed}")
+            return
+        strong = tier == "strong"
+        why = ", risky paths:" if files else ", the changed-file list is unreadable or too long"
+        print((("strong review" + why) if strong else "normal review") + (f"\n{listed}" if listed else ""))
     pre = inherited_preamble(a, w)
     for name, role in zip(names, roles):
         ns = argparse.Namespace(name=name, dir=w["dir"], task=None, task_bytes=body, verify=None, verify_timeout=600, trust=False,
                                 keep=False, preamble=pre, agent=a.agent, codex_hooks=None, subagent_model=None,
                                 advisor=getattr(a, "advisor", None), effort=getattr(a, "effort", None),
-                                role=role, budget=None, read_only=True, review_of=a.name, codex_exec=a.codex_exec)
-        run = start(rex, ns, list(a.agent_args))
+                                role=role, budget=None, read_only=True, review_of=a.name, codex_exec=a.codex_exec, by_risk=getattr(a, "by_risk", False))
+        args = list(a.agent_args)
+        meta = load_role(role)["meta"]
+        if (strong and (a.agent or meta.get("agent", "claude")) == "claude" and not flag_value(args, "--model", "-m")
+                and (model_rank(meta.get("model", "")) or 0) < model_rank("opus")):
+            args = ["--model", "opus", *args]
+            ns.tool_model = True  # chosen here, not forced by the caller: no note
+        run = start(rex, ns, args)
         print(f"started {run['name']} ({role}) on {a.name}'s branch at {tip.group(1)[:12]}   block: {run['block']}")
     print(f"next: rex-crew collect; a failed review: rex-crew fix {a.name}")
 
@@ -4012,13 +4130,16 @@ def cmd_fix(rex, a):
     run = start(rex, ns, args)
     roles = ",".join(sorted({r.get("role") or "reviewer" for r in failed}))
     print(f"started {run['name']} ({a.role}) on {len(failed)} failed review(s) of {a.name}   block: {run['block']}"
-          f"\nnext: rex-crew collect {run['name']}; then rex-crew review {a.name} --role {roles}")
+          f"\nnext: rex-crew collect {run['name']}; then rex-crew review {a.name} --role {roles}"
+          + (" --by-risk" if any(r.get("by_risk") for r in failed) else ""))
 
 
 def review_passed(rex, name, tip):
     """Has the branch tip TIP of worker NAME passed review in this session? (on exactly this tip, the newest review of each role passed)"""
     latest = latest_reviews(rex, name, tip)  # every role that reviewed this tip: its newest review must pass
-    return bool(latest) and all(r.get("verdict") == "pass" for r in latest.values())
+    if latest:
+        return all(r.get("verdict") == "pass" for r in latest.values())
+    return any(r["name"] == name and not r.get("review_of") and r.get("review_waived") == tip for r in mine(rex, None))
 
 
 def cmd_integrate(rex, a):
@@ -4465,6 +4586,7 @@ def main():
         q.add_argument("--agent", choices=AGENTS, default=None, help="which agent the worker is: claude (Claude Code, default) or codex (Codex CLI)")
         q.add_argument("--role", metavar="ROLE", help="a named role (`rex-crew roles`): standing instructions put before the task, plus the role's "
                        "agent, model, subagent model, advisor and budget wherever the command line gives none")
+        q.add_argument("--why", metavar="TEXT", help="why this start costs more than its role; `runs` shows it")
         q.add_argument("--budget", metavar="LIMIT", help="time (30m, 2h) or fresh tokens (500k, 2M) the worker may use; then it is told to stop "
                        "and write its report, and closed 5 minutes later. Enforced while collect runs")
         q.add_argument("--codex-exec", action="store_true", help="codex only: run `codex exec` instead of the interactive CLI: no startup "
@@ -4582,6 +4704,9 @@ def main():
                     "for one focused reviewer each: quality,testing,simplification,documentation,smells,critical")
     rv.add_argument("--agent", choices=AGENTS, default=None, help="override the role's agent: a second opinion from the other agent")
     rv.add_argument("--codex-exec", action="store_true", help="with --agent codex: review through `codex exec` (read-only sandbox)")
+    rv.add_argument("--by-risk", action="store_true", help="judge the changed paths first: docs/tests only with a passed --verify need no "
+                    "reviewer; auth, secrets, permissions, migrations, deletion get a stronger model (opus); in doubt the higher tier. "
+                    "Paths only, not content; your own regexes: ~/.config/rex-crew/risky-paths, one per line")
     rv.add_argument("--base", help="review the commits after this ref (default: where the worker started)")
     rv.add_argument("--as", dest="as_name", metavar="NAME", help="the reviewer's name (default NAME-rv); give another for a second reviewer")
     rv.add_argument("--effort", choices=EFFORTS, help="how hard the reviewer thinks (default: the role's)")

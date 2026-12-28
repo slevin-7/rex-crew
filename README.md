@@ -42,7 +42,9 @@ six focused reviewers and a `fixer`), and your own go in `~/.config/rex-crew/rol
 **A review gate before merging.** `rex-crew review NAME` starts a fresh, read-only reviewer on a finished worker's
 branch, in a new pane every time. `--role quality,testing,critical` starts one focused reviewer per role side by side,
 and `rex-crew fix NAME` starts a fixer on the findings of the reviews that failed. `integrate --require-review` merges
-only branches whose current tip passed every role that reviewed it.
+only branches whose current tip passed every role that reviewed it. `review NAME --by-risk` picks by the changed paths:
+no reviewer for docs and tests whose verify passed, a stronger model for auth, secrets, migrations or deletion, the normal
+reviewer for the rest.
 
 **Token control.** Every report says what the worker used, per model: main turns, subagents and advisor calls.
 `--subagent-model haiku` lets workers open subagents that cost little. `--advisor opus` lets a cheaper worker
@@ -172,6 +174,9 @@ The instructions go before the task, and the command line always beats the role 
 is a Codex reviewer; the role's models are for its own agent, so that one runs on Codex's default model). Put yours in `~/.config/rex-crew/roles/NAME.md`; one with a shipped role's name replaces it.
 In a `fanout` plan, `"role"` and `"budget"` work at the top level and per worker.
 
+A start that costs more than its role (model, subagent model, advisor, effort) says so
+(`role builder: sonnet/medium, you forced opus/high`), and `runs` shows it, with your `--why TEXT` if you gave one.
+
 `read_only` is checked, not enforced: the worker could still write, but the result says so. `review` always uses a
 read-only role and records the reviewed commit, so a review of an older tip does not let a newer one through.
 
@@ -206,7 +211,7 @@ The orchestrator's context is the expensive part: everything it reads stays ther
 export REX_CREW_HOST=buildbox
 export REX_CREW_SESSION=$(rex-crew session my-task)     # creates the session on the host if missing
 
-rex-crew run NAME /abs/dir task.md [--role R] [--budget B] [--policy F] [--verify CMD] [--verify-timeout SEC] [--trust] [--keep] [--no-commit] [--effort low..max] [--plan-first] [--verify-rounds N] [--cache-ttl 5m|1h] [--review ROLES] [--preamble F] [--brief] [--agent claude|codex] [--codex-exec] [--codex-hooks skip|trust] [--subagent-model M] [--advisor M] [-- AGENT_ARGS]
+rex-crew run NAME /abs/dir task.md [--role R] [--budget B] [--policy F] [--verify CMD] [--verify-timeout SEC] [--trust] [--keep] [--no-commit] [--why TEXT] [--effort low..max] [--plan-first] [--verify-rounds N] [--cache-ttl 5m|1h] [--review ROLES] [--preamble F] [--brief] [--agent claude|codex] [--codex-exec] [--codex-hooks skip|trust] [--subagent-model M] [--advisor M] [-- AGENT_ARGS]
 
 # several at once: one checkout each, start all, collect
 A=$(rex-crew checkout api /abs/repo --copy .env.example)   # git worktree on branch crew/api
@@ -217,7 +222,7 @@ rex-crew collect --brief                # per worker: header, ATTENTION, git, ve
 # or from one plan file: all checkouts and workers, or nothing; then merge the branches back
 rex-crew fanout plan.json [--preamble F]
 rex-crew integrate /abs/repo api docs --verify 'npm test' [--verify-timeout SEC] [--require-review]
-rex-crew review api [--role security] [--agent codex] [--base REF] [--as NAME]   # a fresh read-only reviewer on a finished worker's branch
+rex-crew review api [--by-risk] [--role security] [--agent codex] [--base REF] [--as NAME]   # a fresh read-only reviewer on a finished worker's branch
 rex-crew review api --role quality,testing,critical   # one focused reviewer per role, side by side (named api-quality, ...)
 rex-crew salvage api [--close]                       # a replacement for a dead or stuck worker, on its checkout and branch (max 3)
 rex-crew watch --drive plan.json [--max-workers N]    # the fanout, collect, integrate loop on autopilot; stops at anything odd, never pushes
